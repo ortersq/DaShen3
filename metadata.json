@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix Hyperliquid Copy Trading Bot5555",
+  "description": "A robust, edge-case tested Python copy trading bot for Hyperliquid with dual-leader support and built-in risk controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

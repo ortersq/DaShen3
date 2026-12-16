@@ -1,0 +1,13 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+console_auth.json
+leaders_config.json
+copy_state_*.json
+studio_reports/
+*.tmp
