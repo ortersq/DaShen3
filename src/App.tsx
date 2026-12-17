@@ -288,7 +288,7 @@ export default function App() {
             onOpenLeadersModal={() => setLeadersModalOpen(true)}
           />
         ) : (
-          <LogsView logs={status.logs} status={status} />
+          <LogsView token={token} logs={status.logs} status={status} />
         )}
       </main>
 

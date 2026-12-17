@@ -1,3 +1,10 @@
+import type {
+  Leader1yStats,
+  AlignedTimelineRow,
+} from '../engine/performanceCurve';
+import type { LeaderTradeReplayStats } from '../engine/tradeReplay';
+import type { AuditLogSummary, CopyAuditRecord } from '../engine/auditLogger';
+
 export type KeyMode = 'unconfigured' | 'readonly' | 'full';
 
 export interface PositionSnapshot {
@@ -173,12 +180,6 @@ export interface DetailedTradesResponse {
   trades: DetailedTradeFill[];
   error?: string;
 }
-import {
-  type Leader1yStats,
-  type AlignedTimelineRow,
-  type SimulatedPortfolioPoint,
-} from '../engine/performanceCurve';
-import type { LeaderTradeReplayStats } from '../engine/tradeReplay';
 
 export interface LeaderPerformance1yResponse {
   ok: boolean;
@@ -195,6 +196,25 @@ export interface LeaderPerformance1yResponse {
   replayInitialCapitalUsd?: number;
   replayApplyFriction?: boolean;
   error?: string;
+}
+
+export interface CopyAuditLogsResponse {
+  ok: boolean;
+  totalAvailableRecords: number;
+  filteredTotalRecords: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  summary: AuditLogSummary;
+  records: CopyAuditRecord[];
+  error?: string;
+}
+
+export interface RawRuntimeLogsResponse {
+  ok: boolean;
+  totalLines: number;
+  filteredLines: number;
+  lines: string[];
 }
 
 

@@ -46,13 +46,41 @@ import {
   type LeaderTradeReplayStats,
 } from '../engine/tradeReplay';
 import { LeaderFillsStore, type StoredRawFill } from './fillsStore';
+import { CopyAuditStore } from './auditStore';
+import {
+  buildCopyAuditRecord,
+  exportAuditRecordsCsv,
+  filterAuditRecords,
+  formatAuditRecordLogLine,
+  formatUtc8DateTimeMs,
+  summarizeAuditRecords,
+  type AuditLogFilterQuery,
+  type CopyAuditCategory,
+  type CopyAuditOutcome,
+  type CopyAuditRecord,
+  type ExtendedFillInput,
+} from '../engine/auditLogger';
 import type {
+  CopyAuditLogsResponse,
   DetailedTradeFill,
   DetailedTradesResponse,
   LeaderFillCoverage,
   LeaderPerformance1yResponse,
   LeaderTradesSummary,
+  RawRuntimeLogsResponse,
 } from '../types/console';
+
+interface TradeExecutionOutcome {
+  filledSz: number;
+  avgPx: number;
+  midPx: number;
+  limitPx: number;
+  oid: number | null;
+  orderRttMs: number;
+  statusLabel: string;
+  errorMsg: string;
+  outcome: 'FILLED' | 'DRY_FILLED' | 'REJECTED' | 'ERROR' | 'SKIPPED_PAUSED' | 'SKIPPED_UNSUPPORTED';
+}
 
 export type KeyMode = 'unconfigured' | 'readonly' | 'full';
 
@@ -261,6 +289,7 @@ export class HyperliquidCopyEngine {
   private isPolling = false;
   private started = false;
   private fillsStore = new LeaderFillsStore();
+  private auditStore = new CopyAuditStore();
   private portfolioHistoryCache = new Map<
     string,
     {
@@ -288,6 +317,8 @@ export class HyperliquidCopyEngine {
   constructor() {
     this.loadLeadersConfig();
     this.state = createEmptyState(this.leaderOrder);
+    this.auditStore.init();
+    this.recentLogs = this.auditStore.readRuntimeLogTail(500);
   }
 
   private getLeadersConfigFilePath(): string {
@@ -417,12 +448,13 @@ export class HyperliquidCopyEngine {
   }
 
   private logMsg(msg: string): void {
-    const line = `[${this.formatTsTz8()}] ${msg}`;
+    const line = `[${formatUtc8DateTimeMs(Date.now())}] ${msg}`;
     console.log(line);
     this.recentLogs.push(line);
-    if (this.recentLogs.length > 150) {
+    if (this.recentLogs.length > 500) {
       this.recentLogs.shift();
     }
+    this.auditStore.appendRuntimeLogLine(line);
 
     if (
       msg.includes('[实际成交]') ||
@@ -438,6 +470,75 @@ export class HyperliquidCopyEngine {
     } else if (msg.includes('[总杠杆封顶]')) {
       void this.sendPhoneNotify(line, 'lev_block', 60);
     }
+  }
+
+  private inferAuditCategory(
+    fills: ExtendedFillInput[],
+    curV: number,
+    isIncreasingRisk: boolean,
+    afterVirtualPos: number
+  ): CopyAuditCategory {
+    const hasFlip = fills.some((f) => String(f.dir ?? '').includes('>'));
+    if (hasFlip || (Math.abs(curV) > 1e-8 && curV * afterVirtualPos < -1e-8)) {
+      return 'FLIP';
+    }
+    if (Math.abs(curV) <= 1e-8) {
+      return 'OPEN';
+    }
+    if (isIncreasingRisk) {
+      return 'ADD';
+    }
+    if (Math.abs(afterVirtualPos) <= 1e-8) {
+      return 'CLOSE';
+    }
+    return 'REDUCE';
+  }
+
+  private recordCopyAudit(params: {
+    leaderAddress: string;
+    leaderName: string;
+    coin: string;
+    category: CopyAuditCategory;
+    outcome: CopyAuditOutcome;
+    fills: ExtendedFillInput[];
+    curVirtualPos: number;
+    afterVirtualPos: number;
+    pendBefore: number;
+    cleanedPend: number;
+    pendAfter: number;
+    batchOpenDelta?: number;
+    batchCloseDelta?: number;
+    totalNewDelta?: number;
+    targetScaledSz?: number;
+    flooredExecSz?: number;
+    targetNotionalUsd?: number;
+    totalVirtualPosBefore?: number;
+    canReduce?: boolean;
+    mySide: 'B' | 'A' | null;
+    myActionLabel: string;
+    myMidPx?: number;
+    myLimitPx?: number;
+    myAvgPx?: number;
+    myFilledSz?: number;
+    myOid?: number | null;
+    orderRttMs?: number | null;
+    reason: string;
+  }): CopyAuditRecord {
+    const cfg = this.leadersMap[params.leaderAddress];
+    const weight = cfg ? (this.liveWeights[params.leaderAddress] ?? cfg.triWeight) : 0;
+    const record = buildCopyAuditRecord({
+      seq: this.auditStore.allocateSeq(),
+      mode: this.dryRun ? 'DRY_RUN' : 'LIVE',
+      leaderWeightPct: Number((weight * 100).toFixed(2)),
+      leaderInitEquityUsd: cfg?.initEquity ?? 0,
+      leaderLiveEquityUsd: this.leaderLiveEquities[params.leaderAddress] ?? 0,
+      myEquityUsd: this.accountSnapshot.equity ?? 0,
+      ratio: this.liveRatios[params.leaderAddress] ?? 0,
+      ...params,
+    });
+    this.auditStore.appendRecord(record);
+    this.logMsg(formatAuditRecordLogLine(record));
+    return record;
   }
 
   public hasNotifyConfigured(): boolean {
@@ -858,7 +959,7 @@ export class HyperliquidCopyEngine {
         await this.subClient.userFills({ user: addr }, (event) => {
           if (event.isSnapshot) return;
           for (const f of event.fills) {
-            this.ingestFill(addr, f as unknown as FillEvent);
+            this.ingestFill(addr, f as unknown as ExtendedFillInput, 'ws');
           }
         });
       }
@@ -1306,7 +1407,11 @@ export class HyperliquidCopyEngine {
     );
   }
 
-  private ingestFill(leader: string, fill: FillEvent): void {
+  private ingestFill(
+    leader: string,
+    fill: ExtendedFillInput,
+    source: 'ws' | 'rest' = 'ws'
+  ): void {
     const tid = String(fill.tid ?? '');
     if (!tid) return;
     if (Number(fill.time ?? 0) < this.minSessionIngestMs) return;
@@ -1320,9 +1425,31 @@ export class HyperliquidCopyEngine {
     const nowS = Date.now() / 1000;
     this.seenTids.set(dedupKey, nowS);
 
+    const enrichedFill: ExtendedFillInput = {
+      ...fill,
+      _ingestSource: source,
+    };
+
+    const cfg = this.leadersMap[leader];
+    const leaderLabel = cfg?.name ?? `收尾_${leader.slice(0, 6)}..${leader.slice(-4)}`;
+    const px = Number(fill.px ?? 0);
+    const sz = Math.abs(Number(fill.sz ?? 0));
+    const oid = Number(fill.oid ?? 0) || 0;
+    const closedPnl = Number(fill.closedPnl ?? 0) || 0;
+    const startPos = Number(fill.startPosition ?? 0) || 0;
+    const fillTimeMs = Number(fill.time ?? 0);
+    const sideLabel = fill.side === 'B' ? '买' : '卖';
+    this.logMsg(
+      `[大神成交通知][${source.toUpperCase()}][${leaderLabel}] ${coin} ${fill.dir || sideLabel} | 方向:${sideLabel} 数量:${sz} @ $${px} (名义:$${(
+        sz * px
+      ).toFixed(2)}) | 仓位前:${startPos} 平仓PnL:${closedPnl >= 0 ? '+' : ''}$${closedPnl.toFixed(
+        2
+      )} | tid=${tid} oid=${oid || '-'} 链上时间=${formatUtc8DateTimeMs(fillTimeMs)}`
+    );
+
     const key = `${leader}::${coin}`;
     const list = this.fillBuffer.get(key) ?? [];
-    list.push(fill);
+    list.push(enrichedFill);
     this.fillBuffer.set(key, list);
     if (!this.bufferFirstArrival.has(key)) {
       this.bufferFirstArrival.set(key, nowS);
@@ -1379,21 +1506,67 @@ export class HyperliquidCopyEngine {
     refPx: number,
     allowReduceClose: boolean,
     vwapRef = 0
-  ): Promise<number> {
-    if (sz <= 0) return 0;
+  ): Promise<TradeExecutionOutcome> {
+    if (sz <= 0) {
+      return {
+        filledSz: 0,
+        avgPx: 0,
+        midPx: refPx,
+        limitPx: 0,
+        oid: null,
+        orderRttMs: 0,
+        statusLabel: 'skip_zero_sz',
+        errorMsg: '目标下单量为 0',
+        outcome: 'SKIPPED_PAUSED',
+      };
+    }
 
     if (this.dryRun) {
+      const dex = coin.includes(':') ? coin.split(':')[0] : '';
+      let midPx = refPx;
+      try {
+        const mids = await this.infoClient.allMids(dex ? { dex } : undefined);
+        const candidate = Number(mids[coin] ?? refPx);
+        if (candidate > 0) midPx = candidate;
+      } catch {
+        // use refPx
+      }
+      const slip = ENGINE_CONSTANTS.SLIPPAGE * (coin.includes(':') ? 1.5 : 1.0);
+      const limitPx = midPx * (isBuy ? 1 + slip : 1 - slip);
       this.logMsg(
-        `[模拟下单] ${isBuy ? '买入/做多' : '卖出/做空'} ${sz} ${coin} (约$${(sz * refPx).toFixed(
-          1
+        `[模拟下单] ${isBuy ? '买入/做多' : '卖出/做空'} ${sz} ${coin} | 盘口Mid=$${midPx.toFixed(
+          4
+        )} (巨鲸VWAP=$${(vwapRef || refPx).toFixed(4)}, 模拟名义$${(sz * midPx).toFixed(
+          2
         )}, reduce_only=${allowReduceClose})`
       );
-      return sz;
+      return {
+        filledSz: sz,
+        avgPx: midPx,
+        midPx,
+        limitPx,
+        oid: null,
+        orderRttMs: 0,
+        statusLabel: 'dry_filled',
+        errorMsg: '',
+        outcome: 'DRY_FILLED',
+      };
     }
 
     if (!this.exchangeClient) {
-      this.logMsg(`[实盘跳过] 未配置 API Wallet 私钥，无法执行 ${coin} 实盘下单`);
-      return 0;
+      const errMsg = '未配置 API Wallet 私钥，无法执行实盘下单';
+      this.logMsg(`[实盘跳过] ${errMsg} (${coin})`);
+      return {
+        filledSz: 0,
+        avgPx: 0,
+        midPx: refPx,
+        limitPx: 0,
+        oid: null,
+        orderRttMs: 0,
+        statusLabel: 'no_exchange_client',
+        errorMsg: errMsg,
+        outcome: 'SKIPPED_PAUSED',
+      };
     }
 
     if (this.symbolConverter?.getAssetId(coin) === undefined) {
@@ -1402,10 +1575,24 @@ export class HyperliquidCopyEngine {
     const assetId = this.symbolConverter?.getAssetId(coin);
     const szDec = this.symbolConverter?.getSzDecimals(coin) ?? 2;
     if (assetId === undefined) {
-      this.logMsg(`[不支持品种] 未找到 ${coin} 的资产编号`);
-      return 0;
+      const errMsg = `未找到 ${coin} 的资产编号`;
+      this.logMsg(`[不支持品种] ${errMsg}`);
+      return {
+        filledSz: 0,
+        avgPx: 0,
+        midPx: refPx,
+        limitPx: 0,
+        oid: null,
+        orderRttMs: 0,
+        statusLabel: 'unsupported_asset',
+        errorMsg: errMsg,
+        outcome: 'SKIPPED_UNSUPPORTED',
+      };
     }
 
+    let midPx = refPx;
+    let rawLimitPx = 0;
+    const orderStartMs = Date.now();
     try {
       if (!this.leverageSetCoins.has(coin)) {
         const targetLev = Math.max(
@@ -1437,7 +1624,6 @@ export class HyperliquidCopyEngine {
       }
 
       const dex = coin.includes(':') ? coin.split(':')[0] : '';
-      let midPx = refPx;
       try {
         const mids = await this.infoClient.allMids(dex ? { dex } : undefined);
         const candidate = Number(mids[coin] ?? refPx);
@@ -1447,17 +1633,29 @@ export class HyperliquidCopyEngine {
       }
 
       if (midPx <= 0) {
-        this.logMsg(`[无法定价] ${coin} 无有效参考价，放弃下单`);
-        return 0;
+        const errMsg = `${coin} 无有效参考价，放弃下单`;
+        this.logMsg(`[无法定价] ${errMsg}`);
+        return {
+          filledSz: 0,
+          avgPx: 0,
+          midPx: 0,
+          limitPx: 0,
+          oid: null,
+          orderRttMs: Date.now() - orderStartMs,
+          statusLabel: 'no_price',
+          errorMsg: errMsg,
+          outcome: 'ERROR',
+        };
       }
 
-      let rawLimitPx: number;
       if (!allowReduceClose && vwapRef > 0) {
         const priceDev = isBuy ? (midPx - vwapRef) / vwapRef : (vwapRef - midPx) / vwapRef;
         if (priceDev > ENGINE_CONSTANTS.MAX_VWAP_DEVIATION) {
-          rawLimitPx = vwapRef * (isBuy ? 1 + ENGINE_CONSTANTS.MAX_VWAP_DEVIATION : 1 - ENGINE_CONSTANTS.MAX_VWAP_DEVIATION);
+          rawLimitPx =
+            vwapRef *
+            (isBuy ? 1 + ENGINE_CONSTANTS.MAX_VWAP_DEVIATION : 1 - ENGINE_CONSTANTS.MAX_VWAP_DEVIATION);
           this.logMsg(
-            `[防扫盘锁价] ${coin} 盘口 $${midPx.toFixed(2)} 偏离巨鲸均价 $${vwapRef.toFixed(2)} 达 ${(
+            `[防扫盘锁价] ${coin} 盘口 $${midPx.toFixed(4)} 偏离巨鲸均价 $${vwapRef.toFixed(4)} 达 ${(
               priceDev * 100
             ).toFixed(2)}%，死锁限价 $${roundHlPrice(rawLimitPx, szDec)}`
           );
@@ -1474,6 +1672,7 @@ export class HyperliquidCopyEngine {
 
       const limitPxStr = formatPrice(rawLimitPx, szDec, 'perp');
       const szStr = formatSize(sz, szDec);
+      const parsedLimitPx = Number(limitPxStr) || rawLimitPx;
 
       const res = await this.exchangeClient.order({
         orders: [
@@ -1488,31 +1687,98 @@ export class HyperliquidCopyEngine {
         ],
         grouping: 'na',
       });
+      const rttMs = Date.now() - orderStartMs;
 
-      this.logMsg(`[实盘回执] ${coin} ${isBuy ? '买' : '卖'} ${szStr} @限价$${limitPxStr} -> ${res.status}`);
+      this.logMsg(
+        `[实盘回执] ${coin} ${isBuy ? '买' : '卖'} ${szStr} @限价$${limitPxStr} (Mid=$${midPx.toFixed(
+          4
+        )}) -> ${res.status} (${rttMs}ms)`
+      );
       const statuses = res.response?.data?.statuses ?? [];
-      if (statuses.length === 0) return 0;
+      if (statuses.length === 0) {
+        return {
+          filledSz: 0,
+          avgPx: 0,
+          midPx,
+          limitPx: parsedLimitPx,
+          oid: null,
+          orderRttMs: rttMs,
+          statusLabel: 'empty_status',
+          errorMsg: '交易所返回空状态数组',
+          outcome: 'REJECTED',
+        };
+      }
       const st0 = statuses[0] as unknown as Record<string, unknown>;
       if ('error' in st0) {
-        this.logMsg(`[下单被拒] ${String(st0.error)}`);
-        return 0;
+        const errMsg = String(st0.error);
+        this.logMsg(`[下单被拒] ${errMsg}`);
+        return {
+          filledSz: 0,
+          avgPx: 0,
+          midPx,
+          limitPx: parsedLimitPx,
+          oid: null,
+          orderRttMs: rttMs,
+          statusLabel: 'rejected',
+          errorMsg: errMsg,
+          outcome: 'REJECTED',
+        };
       }
       if ('filled' in st0 && st0.filled && typeof st0.filled === 'object') {
-        const filled = st0.filled as { totalSz?: string; avgPx?: string };
+        const filled = st0.filled as { totalSz?: string; avgPx?: string; oid?: number };
         const filledSz = Number(filled.totalSz ?? sz);
-        this.logMsg(`[实际成交] ${coin} 数量: ${filledSz} @ $${filled.avgPx ?? '-'}`);
-        return filledSz;
+        const avgPx = Number(filled.avgPx ?? midPx) || midPx;
+        const oid = typeof filled.oid === 'number' ? filled.oid : Number(filled.oid ?? 0) || null;
+        this.logMsg(
+          `[实际成交] ${coin} ${isBuy ? '买' : '卖'} 数量: ${filledSz}/${szStr} @ 均价$${avgPx} (Mid=$${midPx.toFixed(
+            4
+          )}) | OID=${oid ?? '-'} | 耗时=${rttMs}ms`
+        );
+        return {
+          filledSz,
+          avgPx,
+          midPx,
+          limitPx: parsedLimitPx,
+          oid,
+          orderRttMs: rttMs,
+          statusLabel: 'filled',
+          errorMsg: '',
+          outcome: 'FILLED',
+        };
       }
+      return {
+        filledSz: 0,
+        avgPx: 0,
+        midPx,
+        limitPx: parsedLimitPx,
+        oid: null,
+        orderRttMs: rttMs,
+        statusLabel: String(st0),
+        errorMsg: 'IOC 订单未立即成交',
+        outcome: 'REJECTED',
+      };
     } catch (e) {
-      this.logMsg(`[执行异常] ${coin}: ${e instanceof Error ? e.message : String(e)}`);
+      const rttMs = Date.now() - orderStartMs;
+      const errMsg = e instanceof Error ? e.message : String(e);
+      this.logMsg(`[执行异常] ${coin}: ${errMsg}`);
+      return {
+        filledSz: 0,
+        avgPx: 0,
+        midPx,
+        limitPx: rawLimitPx,
+        oid: null,
+        orderRttMs: rttMs,
+        statusLabel: 'exception',
+        errorMsg: errMsg,
+        outcome: 'ERROR',
+      };
     }
-    return 0;
   }
 
   private async flushBatchBuffer(): Promise<void> {
     if (this.isFlushing || this.fillBuffer.size === 0 || !this.masterAddress) return;
     const nowS = Date.now() / 1000;
-    const rawBatches: [string, FillEvent[]][] = [];
+    const rawBatches: [string, ExtendedFillInput[]][] = [];
     for (const k of Array.from(this.fillBuffer.keys())) {
       const firstT = this.bufferFirstArrival.get(k) ?? nowS;
       const lastT = this.bufferLastArrival.get(k) ?? nowS;
@@ -1520,7 +1786,7 @@ export class HyperliquidCopyEngine {
         nowS - lastT >= ENGINE_CONSTANTS.DEBOUNCE_IDLE_SEC ||
         nowS - firstT >= ENGINE_CONSTANTS.MAX_BATCH_WINDOW_SEC
       ) {
-        const list = this.fillBuffer.get(k);
+        const list = this.fillBuffer.get(k) as ExtendedFillInput[] | undefined;
         if (list) rawBatches.push([k, list]);
         this.fillBuffer.delete(k);
         this.bufferFirstArrival.delete(k);
@@ -1543,11 +1809,16 @@ export class HyperliquidCopyEngine {
         const [leader, coin] = key.split('::');
         const cfg = this.leadersMap[leader];
         const leaderLabel = cfg?.name ?? `收尾_${leader.slice(0, 6)}..${leader.slice(-4)}`;
+        const extFills = fills as ExtendedFillInput[];
 
         try {
           const ratio = this.liveRatios[leader] ?? 0;
           const curV = this.state.virtualPos[leader]?.[coin] ?? 0;
           const pend = this.state.pendingDelta[leader]?.[coin] ?? 0;
+          const totalVBefore = this.getAllTrackedAddresses().reduce(
+            (acc, a) => acc + (this.state.virtualPos[a]?.[coin] ?? 0),
+            0
+          );
 
           if (!cfg && Math.abs(curV) < 1e-8 && Math.abs(pend) < 1e-8) {
             this.markFillsProcessed(leader, fills);
@@ -1556,6 +1827,23 @@ export class HyperliquidCopyEngine {
           }
 
           if (ratio <= 0 && Math.abs(curV) < 1e-8 && Math.abs(pend) < 1e-8) {
+            this.recordCopyAudit({
+              leaderAddress: leader,
+              leaderName: leaderLabel,
+              coin,
+              category: 'OPEN',
+              outcome: 'SKIPPED_PAUSED',
+              fills: extFills,
+              curVirtualPos: curV,
+              afterVirtualPos: curV,
+              pendBefore: pend,
+              cleanedPend: pend,
+              pendAfter: pend,
+              totalVirtualPosBefore: totalVBefore,
+              mySide: null,
+              myActionLabel: '比例为0跳过',
+              reason: `当前比例 ratio=${ratio.toFixed(6)} <= 0 且本地无持仓，跳过跟随`,
+            });
             this.markFillsProcessed(leader, fills);
             stateDirty = true;
             continue;
@@ -1570,14 +1858,49 @@ export class HyperliquidCopyEngine {
           }
 
           if (agg.lastPx <= 0) {
-            this.logMsg(`[${leaderLabel}] ${coin} 批次无有效价格，跳过本批`);
+            this.recordCopyAudit({
+              leaderAddress: leader,
+              leaderName: leaderLabel,
+              coin,
+              category: 'OPEN',
+              outcome: 'SKIPPED_UNSUPPORTED',
+              fills: extFills,
+              curVirtualPos: curV,
+              afterVirtualPos: curV,
+              pendBefore: pend,
+              cleanedPend: agg.cleanedPend,
+              pendAfter: agg.cleanedPend,
+              totalVirtualPosBefore: totalVBefore,
+              mySide: null,
+              myActionLabel: '无有效价格跳过',
+              reason: `${coin} 批次无有效成交参考价`,
+            });
             this.markFillsProcessed(leader, fills);
             stateDirty = true;
             continue;
           }
 
           if (agg.skippedPureOpenWhenBlocked) {
-            this.logMsg(`[${leaderLabel}] 保护暂停/收尾中，跳过纯新开仓 ${coin}`);
+            const pauseDesc = this.state.globalManualPause
+              ? this.state.globalPauseReason || '全局手动暂停'
+              : this.leaderPauseReason[leader] || (this.state.onlyReduce[leader] ? '仅平不开收尾模式' : '保护暂停');
+            this.recordCopyAudit({
+              leaderAddress: leader,
+              leaderName: leaderLabel,
+              coin,
+              category: 'OPEN',
+              outcome: 'SKIPPED_PAUSED',
+              fills: extFills,
+              curVirtualPos: curV,
+              afterVirtualPos: curV,
+              pendBefore: pend,
+              cleanedPend: agg.cleanedPend,
+              pendAfter: agg.cleanedPend,
+              totalVirtualPosBefore: totalVBefore,
+              mySide: null,
+              myActionLabel: '暂停/收尾跳过开仓',
+              reason: `保护机制已拦截纯新开仓: ${pauseDesc}`,
+            });
             this.markFillsProcessed(leader, fills);
             stateDirty = true;
             continue;
@@ -1592,7 +1915,11 @@ export class HyperliquidCopyEngine {
           this.logMsg(
             `[${leaderLabel}] ${coin} 动态聚合 ${agg.sortedFills.length} 笔成交 | 净变动:${
               agg.totalNewDelta >= 0 ? '+' : ''
-            }${agg.totalNewDelta.toFixed(6)} | 巨鲸均价:$${agg.vwapPx.toFixed(2)} | 比例:${ratio.toFixed(6)}`
+            }${agg.totalNewDelta.toFixed(6)} (开=${agg.batchOpenDelta.toFixed(6)}, 平=${agg.batchCloseDelta.toFixed(
+              6
+            )}) | 巨鲸VWAP:$${agg.vwapPx.toFixed(4)} | 比例:${ratio.toFixed(6)} | V前=${curV.toFixed(
+              6
+            )} Pend前=${pend.toFixed(6)}`
           );
 
           if (agg.hasClose && Math.abs(curV) > 1e-8 && Math.abs(agg.batchOpenDelta) < 1e-9) {
@@ -1605,6 +1932,26 @@ export class HyperliquidCopyEngine {
               );
               if (this.stateEpoch !== flushEpoch) break;
               if (!supported) {
+                this.recordCopyAudit({
+                  leaderAddress: leader,
+                  leaderName: leaderLabel,
+                  coin,
+                  category: 'CLOSE',
+                  outcome: 'SKIPPED_UNSUPPORTED',
+                  fills: extFills,
+                  curVirtualPos: curV,
+                  afterVirtualPos: curV,
+                  pendBefore: pend,
+                  cleanedPend: agg.cleanedPend,
+                  pendAfter: agg.cleanedPend,
+                  batchOpenDelta: agg.batchOpenDelta,
+                  batchCloseDelta: agg.batchCloseDelta,
+                  totalNewDelta: agg.totalNewDelta,
+                  totalVirtualPosBefore: totalVBefore,
+                  mySide: curV < 0 ? 'B' : 'A',
+                  myActionLabel: '币种精度不支持',
+                  reason: `大神已清仓 ${coin}，但当前环境不支持该币种精度查询`,
+                });
                 this.markFillsProcessed(leader, fills);
                 stateDirty = true;
                 continue;
@@ -1628,9 +1975,28 @@ export class HyperliquidCopyEngine {
               });
 
               if (plan.action === 'skip_already_flat_onchain') {
-                this.logMsg(`[${leaderLabel}] 链上已无 ${coin} 持仓，直接清理名下账本残留`);
                 delete this.state.virtualPos[leader][coin];
                 delete this.state.pendingDelta[leader][coin];
+                this.recordCopyAudit({
+                  leaderAddress: leader,
+                  leaderName: leaderLabel,
+                  coin,
+                  category: 'CLOSE',
+                  outcome: 'SKIPPED_FLAT',
+                  fills: extFills,
+                  curVirtualPos: curV,
+                  afterVirtualPos: 0,
+                  pendBefore: pend,
+                  cleanedPend: agg.cleanedPend,
+                  pendAfter: 0,
+                  batchOpenDelta: agg.batchOpenDelta,
+                  batchCloseDelta: agg.batchCloseDelta,
+                  totalNewDelta: agg.totalNewDelta,
+                  totalVirtualPosBefore: totalV,
+                  mySide: curV < 0 ? 'B' : 'A',
+                  myActionLabel: '链上已平仓·清理账本',
+                  reason: `大神已清仓且主账户链上 ${coin} 持仓为 0，直接核销本地虚拟账本`,
+                });
                 this.markFillsProcessed(leader, fills);
                 this.saveState();
                 stateDirty = false;
@@ -1639,8 +2005,9 @@ export class HyperliquidCopyEngine {
 
               if (plan.action === 'execute') {
                 const isBuy = curV < 0;
+                const actionLabel = isBuy ? '买入全平空单' : '卖出全平多单';
                 this.logMsg(`大神已清仓 ${coin}，全平名下残留 ${plan.closeSz}`);
-                const filled = await this.executeTrade(
+                const execRes = await this.executeTrade(
                   coin,
                   isBuy,
                   plan.closeSz,
@@ -1650,27 +2017,114 @@ export class HyperliquidCopyEngine {
                 );
                 if (this.stateEpoch !== flushEpoch) break;
 
-                const postOnchainSz = filled === 0 && !this.dryRun
-                  ? await this.getLivePosSafe(this.masterAddress, coin)
-                  : onchainSz;
+                const postOnchainSz =
+                  execRes.filledSz === 0 && !this.dryRun
+                    ? await this.getLivePosSafe(this.masterAddress, coin)
+                    : onchainSz;
                 if (this.stateEpoch !== flushEpoch) break;
                 const onchainAlreadyZero =
                   !this.dryRun && postOnchainSz !== null && Math.abs(postOnchainSz) < 1e-8;
 
-                if (filled > 0 || onchainAlreadyZero) {
+                if (execRes.filledSz > 0 || onchainAlreadyZero) {
                   delete this.state.virtualPos[leader][coin];
                   delete this.state.pendingDelta[leader][coin];
+                  this.recordCopyAudit({
+                    leaderAddress: leader,
+                    leaderName: leaderLabel,
+                    coin,
+                    category: 'CLOSE',
+                    outcome: execRes.filledSz > 0 ? execRes.outcome : 'SKIPPED_FLAT',
+                    fills: extFills,
+                    curVirtualPos: curV,
+                    afterVirtualPos: 0,
+                    pendBefore: pend,
+                    cleanedPend: agg.cleanedPend,
+                    pendAfter: 0,
+                    batchOpenDelta: agg.batchOpenDelta,
+                    batchCloseDelta: agg.batchCloseDelta,
+                    totalNewDelta: agg.totalNewDelta,
+                    targetScaledSz: Math.abs(curV),
+                    flooredExecSz: plan.closeSz,
+                    targetNotionalUsd: plan.closeSz * agg.lastPx,
+                    totalVirtualPosBefore: totalV,
+                    canReduce: plan.canReduce,
+                    mySide: isBuy ? 'B' : 'A',
+                    myActionLabel: actionLabel,
+                    myMidPx: execRes.midPx,
+                    myLimitPx: execRes.limitPx,
+                    myAvgPx: execRes.avgPx,
+                    myFilledSz: execRes.filledSz,
+                    myOid: execRes.oid,
+                    orderRttMs: execRes.orderRttMs,
+                    reason:
+                      execRes.filledSz > 0
+                        ? `大神清仓触发全平 (${execRes.statusLabel})`
+                        : '下单未成交但复核链上持仓已为0，已清理虚拟账本',
+                  });
                   this.markFillsProcessed(leader, fills);
                   this.saveState();
                   stateDirty = false;
-                  didTrade = true;
+                  didTrade = execRes.filledSz > 0 || didTrade;
                 } else {
-                  this.state.pendingDelta[leader][coin] = Number((-curV).toFixed(8));
+                  const fallbackPend = Number((-curV).toFixed(8));
+                  this.state.pendingDelta[leader][coin] = fallbackPend;
+                  this.recordCopyAudit({
+                    leaderAddress: leader,
+                    leaderName: leaderLabel,
+                    coin,
+                    category: 'CLOSE',
+                    outcome: execRes.outcome === 'ERROR' ? 'ERROR' : 'REJECTED',
+                    fills: extFills,
+                    curVirtualPos: curV,
+                    afterVirtualPos: curV,
+                    pendBefore: pend,
+                    cleanedPend: agg.cleanedPend,
+                    pendAfter: fallbackPend,
+                    batchOpenDelta: agg.batchOpenDelta,
+                    batchCloseDelta: agg.batchCloseDelta,
+                    totalNewDelta: agg.totalNewDelta,
+                    targetScaledSz: Math.abs(curV),
+                    flooredExecSz: plan.closeSz,
+                    targetNotionalUsd: plan.closeSz * agg.lastPx,
+                    totalVirtualPosBefore: totalV,
+                    canReduce: plan.canReduce,
+                    mySide: isBuy ? 'B' : 'A',
+                    myActionLabel: `${actionLabel}(未成交待补平)`,
+                    myMidPx: execRes.midPx,
+                    myLimitPx: execRes.limitPx,
+                    myOid: execRes.oid,
+                    orderRttMs: execRes.orderRttMs,
+                    reason: execRes.errorMsg || `全平单未能成交(${execRes.statusLabel})，已写入待补平队列`,
+                  });
                   this.markFillsProcessed(leader, fills);
                   stateDirty = true;
                 }
               } else {
-                this.state.pendingDelta[leader][coin] = Number((-curV).toFixed(8));
+                const fallbackPend = Number((-curV).toFixed(8));
+                this.state.pendingDelta[leader][coin] = fallbackPend;
+                this.recordCopyAudit({
+                  leaderAddress: leader,
+                  leaderName: leaderLabel,
+                  coin,
+                  category: 'CLOSE',
+                  outcome: 'QUEUED_DUST',
+                  fills: extFills,
+                  curVirtualPos: curV,
+                  afterVirtualPos: curV,
+                  pendBefore: pend,
+                  cleanedPend: agg.cleanedPend,
+                  pendAfter: fallbackPend,
+                  batchOpenDelta: agg.batchOpenDelta,
+                  batchCloseDelta: agg.batchCloseDelta,
+                  totalNewDelta: agg.totalNewDelta,
+                  targetScaledSz: Math.abs(curV),
+                  flooredExecSz: flooredCurV,
+                  targetNotionalUsd: flooredCurV * agg.lastPx,
+                  totalVirtualPosBefore: totalV,
+                  mySide: curV < 0 ? 'B' : 'A',
+                  myActionLabel: '残留平仓待重试',
+                  reason: '全平金额不足 $10.5 或超出安全减仓条件，转入待补平队列',
+                });
                 this.markFillsProcessed(leader, fills);
                 stateDirty = true;
               }
@@ -1687,6 +2141,27 @@ export class HyperliquidCopyEngine {
           const { sz: execSz, supported } = await this.floorSizeCheckedAsync(coin, Math.abs(newPend));
           if (this.stateEpoch !== flushEpoch) break;
           if (!supported) {
+            this.recordCopyAudit({
+              leaderAddress: leader,
+              leaderName: leaderLabel,
+              coin,
+              category: this.inferAuditCategory(extFills, curV, isIncreasingRisk, curV),
+              outcome: 'SKIPPED_UNSUPPORTED',
+              fills: extFills,
+              curVirtualPos: curV,
+              afterVirtualPos: curV,
+              pendBefore: pend,
+              cleanedPend: agg.cleanedPend,
+              pendAfter: agg.cleanedPend,
+              batchOpenDelta: agg.batchOpenDelta,
+              batchCloseDelta: agg.batchCloseDelta,
+              totalNewDelta: agg.totalNewDelta,
+              targetScaledSz: Math.abs(newPend),
+              totalVirtualPosBefore: totalVBefore,
+              mySide: newPend >= 0 ? 'B' : 'A',
+              myActionLabel: '品种精度不支持',
+              reason: `无法获取 ${coin} 交易精度或当前环境未启用`,
+            });
             this.markFillsProcessed(leader, fills);
             stateDirty = true;
             continue;
@@ -1694,22 +2169,51 @@ export class HyperliquidCopyEngine {
 
           const notional = execSz * agg.lastPx;
           if (execSz <= 0 || notional < ENGINE_CONSTANTS.MIN_ORDER_USD) {
-            if (Math.abs(newPend) < 1e-8) {
+            const nextPend = Math.abs(newPend) < 1e-8 ? 0 : Number(newPend.toFixed(8));
+            if (nextPend === 0) {
               delete this.state.pendingDelta[leader][coin];
             } else {
-              this.state.pendingDelta[leader][coin] = Number(newPend.toFixed(8));
+              this.state.pendingDelta[leader][coin] = nextPend;
+            }
+            if (Math.abs(newPend) >= 1e-8) {
+              this.recordCopyAudit({
+                leaderAddress: leader,
+                leaderName: leaderLabel,
+                coin,
+                category: this.inferAuditCategory(extFills, curV, isIncreasingRisk, curV),
+                outcome: 'QUEUED_DUST',
+                fills: extFills,
+                curVirtualPos: curV,
+                afterVirtualPos: curV,
+                pendBefore: pend,
+                cleanedPend: agg.cleanedPend,
+                pendAfter: nextPend,
+                batchOpenDelta: agg.batchOpenDelta,
+                batchCloseDelta: agg.batchCloseDelta,
+                totalNewDelta: agg.totalNewDelta,
+                targetScaledSz: Math.abs(newPend),
+                flooredExecSz: execSz,
+                targetNotionalUsd: Math.abs(newPend) * agg.lastPx,
+                totalVirtualPosBefore: totalVBefore,
+                mySide: newPend >= 0 ? 'B' : 'A',
+                myActionLabel: '蓄水池攒单(<$10.5)',
+                reason: `累计待执行 ${newPend.toFixed(6)} (约 $${(
+                  Math.abs(newPend) * agg.lastPx
+                ).toFixed(2)} < $${ENGINE_CONSTANTS.MIN_ORDER_USD})，暂存蓄水池等待合并`,
+              });
             }
             this.markFillsProcessed(leader, fills);
             stateDirty = true;
-            if (Math.abs(newPend) >= 1e-8) {
-              this.logMsg(
-                `[蓄水池攒单] ${coin} 累计待执行 ${newPend.toFixed(6)} (约 $${(
-                  Math.abs(newPend) * agg.lastPx
-                ).toFixed(2)} < $10.5)，继续等待合并`
-              );
-            }
             continue;
           }
+
+          const isBuy = newPend > 0;
+          const catGuess = this.inferAuditCategory(
+            extFills,
+            curV,
+            isIncreasingRisk,
+            curV + (isBuy ? execSz : -execSz)
+          );
 
           if (isIncreasingRisk) {
             const snapAgeSec = (Date.now() - this.accountSnapshot.updatedTs) / 1000;
@@ -1722,13 +2226,62 @@ export class HyperliquidCopyEngine {
             const myNtl = this.accountSnapshot.notional ?? 0;
 
             if (myEq > 0 && notional > myEq * ENGINE_CONSTANTS.MAX_SINGLE_ORDER_MULT) {
-              this.logMsg(`[单笔金额锁] ${coin} 金额 $${notional.toFixed(0)} 超出净值 4x，已拦截`);
+              this.recordCopyAudit({
+                leaderAddress: leader,
+                leaderName: leaderLabel,
+                coin,
+                category: catGuess,
+                outcome: 'SKIPPED_RISK',
+                fills: extFills,
+                curVirtualPos: curV,
+                afterVirtualPos: curV,
+                pendBefore: pend,
+                cleanedPend: agg.cleanedPend,
+                pendAfter: this.state.pendingDelta[leader]?.[coin] ?? 0,
+                batchOpenDelta: agg.batchOpenDelta,
+                batchCloseDelta: agg.batchCloseDelta,
+                totalNewDelta: agg.totalNewDelta,
+                targetScaledSz: Math.abs(newPend),
+                flooredExecSz: execSz,
+                targetNotionalUsd: notional,
+                totalVirtualPosBefore: totalVBefore,
+                mySide: isBuy ? 'B' : 'A',
+                myActionLabel: '单笔4x风控拦截',
+                reason: `目标金额 $${notional.toFixed(2)} 超出账户净值($${myEq.toFixed(2)}) 的 ${
+                  ENGINE_CONSTANTS.MAX_SINGLE_ORDER_MULT
+                }x 上限`,
+              });
               this.markFillsProcessed(leader, fills);
               stateDirty = true;
               continue;
             }
             if (myEq > 0 && (myNtl + batchAddedNtl + notional) / myEq > ENGINE_CONSTANTS.MAX_ACCOUNT_LEVERAGE) {
-              this.logMsg(`[总杠杆封顶] 账户总敞口将超 ${ENGINE_CONSTANTS.MAX_ACCOUNT_LEVERAGE}x，拦截新增 ${coin}`);
+              const projectedLev = (myNtl + batchAddedNtl + notional) / myEq;
+              this.recordCopyAudit({
+                leaderAddress: leader,
+                leaderName: leaderLabel,
+                coin,
+                category: catGuess,
+                outcome: 'SKIPPED_RISK',
+                fills: extFills,
+                curVirtualPos: curV,
+                afterVirtualPos: curV,
+                pendBefore: pend,
+                cleanedPend: agg.cleanedPend,
+                pendAfter: this.state.pendingDelta[leader]?.[coin] ?? 0,
+                batchOpenDelta: agg.batchOpenDelta,
+                batchCloseDelta: agg.batchCloseDelta,
+                totalNewDelta: agg.totalNewDelta,
+                targetScaledSz: Math.abs(newPend),
+                flooredExecSz: execSz,
+                targetNotionalUsd: notional,
+                totalVirtualPosBefore: totalVBefore,
+                mySide: isBuy ? 'B' : 'A',
+                myActionLabel: '总杠杆封顶拦截',
+                reason: `叠加后账户总杠杆将达 ${projectedLev.toFixed(2)}x > ${
+                  ENGINE_CONSTANTS.MAX_ACCOUNT_LEVERAGE
+                }x 封顶`,
+              });
               this.markFillsProcessed(leader, fills);
               stateDirty = true;
               continue;
@@ -1747,15 +2300,36 @@ export class HyperliquidCopyEngine {
             if (!waveRes.allowed) {
               this.state.globalManualPause = true;
               this.state.globalPauseReason = `1h独立建仓波次达${ENGINE_CONSTANTS.MAX_OPENS_PER_HOUR}次熔断`;
+              this.recordCopyAudit({
+                leaderAddress: leader,
+                leaderName: leaderLabel,
+                coin,
+                category: catGuess,
+                outcome: 'SKIPPED_RISK',
+                fills: extFills,
+                curVirtualPos: curV,
+                afterVirtualPos: curV,
+                pendBefore: pend,
+                cleanedPend: agg.cleanedPend,
+                pendAfter: this.state.pendingDelta[leader]?.[coin] ?? 0,
+                batchOpenDelta: agg.batchOpenDelta,
+                batchCloseDelta: agg.batchCloseDelta,
+                totalNewDelta: agg.totalNewDelta,
+                targetScaledSz: Math.abs(newPend),
+                flooredExecSz: execSz,
+                targetNotionalUsd: notional,
+                totalVirtualPosBefore: totalVBefore,
+                mySide: isBuy ? 'B' : 'A',
+                myActionLabel: '1h波次熔断拦截',
+                reason: `1小时内独立建仓波次已达 ${ENGINE_CONSTANTS.MAX_OPENS_PER_HOUR} 次上限，已全局暂停新开仓`,
+              });
               this.markFillsProcessed(leader, fills);
               this.saveState();
               stateDirty = false;
-              this.logMsg(`[波次死循环熔断] 1小时内独立建仓波次已达 ${ENGINE_CONSTANTS.MAX_OPENS_PER_HOUR} 次上限，已全局暂停新开仓`);
               continue;
             }
           }
 
-          const isBuy = newPend > 0;
           const signedTry = isBuy ? execSz : -execSz;
           const totalV = this.getAllTrackedAddresses().reduce(
             (acc, a) => acc + (this.state.virtualPos[a]?.[coin] ?? 0),
@@ -1766,7 +2340,7 @@ export class HyperliquidCopyEngine {
             Math.abs(afterTryV) < Math.abs(totalV) - 1e-10 &&
             (totalV * afterTryV >= -1e-12 || Math.abs(afterTryV) < 1e-8);
 
-          const filledSz = await this.executeTrade(
+          const execRes = await this.executeTrade(
             coin,
             isBuy,
             execSz,
@@ -1776,31 +2350,113 @@ export class HyperliquidCopyEngine {
           );
           if (this.stateEpoch !== flushEpoch) break;
 
-          if (filledSz > 0) {
-            const signedFilled = isBuy ? filledSz : -filledSz;
-            const newV = curV + signedFilled;
-            const remPend = newPend - signedFilled;
-            if (Math.abs(newV) < 1e-8) {
+          const baseActionLabel =
+            catGuess === 'FLIP'
+              ? isBuy
+                ? '空翻多/反手'
+                : '多翻空/反手'
+              : canReduce
+                ? isBuy
+                  ? '买入平空'
+                  : '卖出平多'
+                : isBuy
+                  ? '买入开多'
+                  : '卖出开空';
+
+          if (execRes.filledSz > 0) {
+            const signedFilled = isBuy ? execRes.filledSz : -execRes.filledSz;
+            const newV = Number((curV + signedFilled).toFixed(8));
+            const remPend = Number((newPend - signedFilled).toFixed(8));
+            const afterVStored = Math.abs(newV) < 1e-8 ? 0 : newV;
+            const afterPendStored = Math.abs(remPend) < 1e-8 ? 0 : remPend;
+            if (afterVStored === 0) {
               delete this.state.virtualPos[leader][coin];
             } else {
-              this.state.virtualPos[leader][coin] = Number(newV.toFixed(8));
+              this.state.virtualPos[leader][coin] = afterVStored;
             }
-            if (Math.abs(remPend) < 1e-8) {
+            if (afterPendStored === 0) {
               delete this.state.pendingDelta[leader][coin];
             } else {
-              this.state.pendingDelta[leader][coin] = Number(remPend.toFixed(8));
+              this.state.pendingDelta[leader][coin] = afterPendStored;
             }
             if (isIncreasingRisk) {
-              batchAddedNtl += filledSz * agg.lastPx;
+              batchAddedNtl += execRes.filledSz * (execRes.avgPx || agg.lastPx);
             }
+            this.recordCopyAudit({
+              leaderAddress: leader,
+              leaderName: leaderLabel,
+              coin,
+              category: this.inferAuditCategory(extFills, curV, isIncreasingRisk, afterVStored),
+              outcome: execRes.outcome,
+              fills: extFills,
+              curVirtualPos: curV,
+              afterVirtualPos: afterVStored,
+              pendBefore: pend,
+              cleanedPend: agg.cleanedPend,
+              pendAfter: afterPendStored,
+              batchOpenDelta: agg.batchOpenDelta,
+              batchCloseDelta: agg.batchCloseDelta,
+              totalNewDelta: agg.totalNewDelta,
+              targetScaledSz: Math.abs(newPend),
+              flooredExecSz: execSz,
+              targetNotionalUsd: notional,
+              totalVirtualPosBefore: totalV,
+              canReduce,
+              mySide: isBuy ? 'B' : 'A',
+              myActionLabel: `${this.dryRun ? '模拟' : ''}${baseActionLabel}`,
+              myMidPx: execRes.midPx,
+              myLimitPx: execRes.limitPx,
+              myAvgPx: execRes.avgPx,
+              myFilledSz: execRes.filledSz,
+              myOid: execRes.oid,
+              orderRttMs: execRes.orderRttMs,
+              reason:
+                this.dryRun
+                  ? `DRY_RUN 模拟按盘口Mid成交 (reduceOnly=${canReduce})`
+                  : `IOC 实盘成交 ${execRes.filledSz}/${execSz} (reduceOnly=${canReduce})`,
+            });
             this.markFillsProcessed(leader, fills);
             this.saveState();
             stateDirty = false;
             didTrade = true;
           } else {
+            const pendAfterFail = !isIncreasingRisk ? Number(newPend.toFixed(8)) : (this.state.pendingDelta[leader]?.[coin] ?? 0);
             if (!isIncreasingRisk) {
-              this.state.pendingDelta[leader][coin] = Number(newPend.toFixed(8));
+              this.state.pendingDelta[leader][coin] = pendAfterFail;
             }
+            this.recordCopyAudit({
+              leaderAddress: leader,
+              leaderName: leaderLabel,
+              coin,
+              category: catGuess,
+              outcome:
+                execRes.outcome === 'ERROR'
+                  ? 'ERROR'
+                  : execRes.outcome === 'SKIPPED_PAUSED' || execRes.outcome === 'SKIPPED_UNSUPPORTED'
+                    ? execRes.outcome
+                    : 'REJECTED',
+              fills: extFills,
+              curVirtualPos: curV,
+              afterVirtualPos: curV,
+              pendBefore: pend,
+              cleanedPend: agg.cleanedPend,
+              pendAfter: pendAfterFail,
+              batchOpenDelta: agg.batchOpenDelta,
+              batchCloseDelta: agg.batchCloseDelta,
+              totalNewDelta: agg.totalNewDelta,
+              targetScaledSz: Math.abs(newPend),
+              flooredExecSz: execSz,
+              targetNotionalUsd: notional,
+              totalVirtualPosBefore: totalV,
+              canReduce,
+              mySide: isBuy ? 'B' : 'A',
+              myActionLabel: `${baseActionLabel}(失败)`,
+              myMidPx: execRes.midPx,
+              myLimitPx: execRes.limitPx,
+              myOid: execRes.oid,
+              orderRttMs: execRes.orderRttMs,
+              reason: execRes.errorMsg || `订单未成交: ${execRes.statusLabel}`,
+            });
             this.markFillsProcessed(leader, fills);
             stateDirty = true;
           }
@@ -1827,6 +2483,9 @@ export class HyperliquidCopyEngine {
     for (const leader of this.getAllTrackedAddresses()) {
       if (this.stateEpoch !== retryEpoch) return;
       const pendMap = this.state.pendingDelta[leader] ?? {};
+      const cfg = this.leadersMap[leader];
+      const leaderLabel = cfg?.name ?? `收尾_${leader.slice(0, 6)}..${leader.slice(-4)}`;
+
       for (const [coin, pend] of Object.entries(pendMap)) {
         if (this.stateEpoch !== retryEpoch) return;
         const curV = this.state.virtualPos[leader]?.[coin] ?? 0;
@@ -1880,17 +2539,87 @@ export class HyperliquidCopyEngine {
           delete this.state.virtualPos[leader][coin];
           delete this.state.pendingDelta[leader][coin];
           dirty = true;
-          this.logMsg(`[残留清理] ${coin} 链上已平仓，自动清理虚拟账本`);
+          this.recordCopyAudit({
+            leaderAddress: leader,
+            leaderName: leaderLabel,
+            coin,
+            category: 'ORPHAN_CLOSE',
+            outcome: 'SKIPPED_FLAT',
+            fills: [],
+            curVirtualPos: curV,
+            afterVirtualPos: 0,
+            pendBefore: pend,
+            cleanedPend: pend,
+            pendAfter: 0,
+            totalVirtualPosBefore: totalV,
+            mySide: curV < 0 ? 'B' : 'A',
+            myActionLabel: '残留巡检清理',
+            myMidPx: midPx,
+            reason: `12s 巡检核查: 大神与我方链上 ${coin} 持仓均为 0，自动清理虚拟账本`,
+          });
         } else if (plan.action === 'execute') {
           const isBuy = curV < 0;
           this.logMsg(`[自动补平] 大神已清仓 ${coin}，自动补单全平残留 ${plan.closeSz}`);
-          const filled = await this.executeTrade(coin, isBuy, plan.closeSz, midPx, plan.canReduce);
+          const execRes = await this.executeTrade(coin, isBuy, plan.closeSz, midPx, plan.canReduce);
           if (this.stateEpoch !== retryEpoch) return;
-          if (filled > 0) {
+          if (execRes.filledSz > 0) {
             delete this.state.virtualPos[leader][coin];
             delete this.state.pendingDelta[leader][coin];
             dirty = true;
             didRetryTrade = true;
+            this.recordCopyAudit({
+              leaderAddress: leader,
+              leaderName: leaderLabel,
+              coin,
+              category: 'ORPHAN_CLOSE',
+              outcome: execRes.outcome,
+              fills: [],
+              curVirtualPos: curV,
+              afterVirtualPos: 0,
+              pendBefore: pend,
+              cleanedPend: pend,
+              pendAfter: 0,
+              targetScaledSz: Math.abs(curV),
+              flooredExecSz: plan.closeSz,
+              targetNotionalUsd: plan.closeSz * midPx,
+              totalVirtualPosBefore: totalV,
+              canReduce: plan.canReduce,
+              mySide: isBuy ? 'B' : 'A',
+              myActionLabel: isBuy ? '自动补平空单' : '自动补平多单',
+              myMidPx: execRes.midPx,
+              myLimitPx: execRes.limitPx,
+              myAvgPx: execRes.avgPx,
+              myFilledSz: execRes.filledSz,
+              myOid: execRes.oid,
+              orderRttMs: execRes.orderRttMs,
+              reason: `大神链上已清仓，12s 巡检自动补平残留 (${execRes.statusLabel})`,
+            });
+          } else {
+            this.recordCopyAudit({
+              leaderAddress: leader,
+              leaderName: leaderLabel,
+              coin,
+              category: 'ORPHAN_CLOSE',
+              outcome: execRes.outcome === 'ERROR' ? 'ERROR' : 'REJECTED',
+              fills: [],
+              curVirtualPos: curV,
+              afterVirtualPos: curV,
+              pendBefore: pend,
+              cleanedPend: pend,
+              pendAfter: pend,
+              targetScaledSz: Math.abs(curV),
+              flooredExecSz: plan.closeSz,
+              targetNotionalUsd: plan.closeSz * midPx,
+              totalVirtualPosBefore: totalV,
+              canReduce: plan.canReduce,
+              mySide: isBuy ? 'B' : 'A',
+              myActionLabel: '自动补平失败',
+              myMidPx: execRes.midPx,
+              myLimitPx: execRes.limitPx,
+              myOid: execRes.oid,
+              orderRttMs: execRes.orderRttMs,
+              reason: execRes.errorMsg || `自动补平未成交 (${execRes.statusLabel})`,
+            });
           }
         }
       }
@@ -1920,7 +2649,7 @@ export class HyperliquidCopyEngine {
             continue;
           }
           for (const f of fills) {
-            this.ingestFill(addr, f as unknown as FillEvent);
+            this.ingestFill(addr, f as unknown as ExtendedFillInput, 'rest');
           }
           outcomes.push(true);
         } catch {
@@ -2061,10 +2790,37 @@ export class HyperliquidCopyEngine {
     for (const p of positions) {
       if (Math.abs(p.szi) < 1e-9) continue;
       const isBuy = p.szi < 0;
-      const filled = await this.executeTrade(p.coin, isBuy, Math.abs(p.szi), p.entryPx, true);
-      if (filled <= 0) {
+      const execRes = await this.executeTrade(p.coin, isBuy, Math.abs(p.szi), p.entryPx, true);
+      if (execRes.filledSz <= 0) {
         failedCoins.push(p.coin);
       }
+      this.recordCopyAudit({
+        leaderAddress: 'emergency',
+        leaderName: '全局一键全平',
+        coin: p.coin,
+        category: 'EMERGENCY_CLOSE',
+        outcome: execRes.filledSz > 0 ? execRes.outcome : execRes.outcome === 'ERROR' ? 'ERROR' : 'REJECTED',
+        fills: [],
+        curVirtualPos: p.szi,
+        afterVirtualPos: execRes.filledSz > 0 ? 0 : p.szi,
+        pendBefore: 0,
+        cleanedPend: 0,
+        pendAfter: 0,
+        targetScaledSz: Math.abs(p.szi),
+        flooredExecSz: Math.abs(p.szi),
+        targetNotionalUsd: Math.abs(p.notional),
+        totalVirtualPosBefore: p.szi,
+        canReduce: true,
+        mySide: isBuy ? 'B' : 'A',
+        myActionLabel: '紧急一键全平',
+        myMidPx: execRes.midPx,
+        myLimitPx: execRes.limitPx,
+        myAvgPx: execRes.avgPx,
+        myFilledSz: execRes.filledSz,
+        myOid: execRes.oid,
+        orderRttMs: execRes.orderRttMs,
+        reason: execRes.filledSz > 0 ? `紧急全平成交 (${execRes.statusLabel})` : execRes.errorMsg || '紧急全平未成交',
+      });
     }
 
     await this.refreshMySnapshot(false);
@@ -2837,6 +3593,59 @@ export class HyperliquidCopyEngine {
     return result;
   }
 
+  public getCopyAuditLogs(query?: AuditLogFilterQuery): CopyAuditLogsResponse {
+    const all = this.auditStore.getAllRecords();
+    const filtered = filterAuditRecords(all, query);
+    const summary = summarizeAuditRecords(filtered);
+    const pageSize = Math.min(200, Math.max(10, Number(query?.pageSize ?? 50) || 50));
+    const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    const page = Math.min(totalPages, Math.max(1, Number(query?.page ?? 1) || 1));
+    const startIdx = (page - 1) * pageSize;
+
+    return {
+      ok: true,
+      totalAvailableRecords: all.length,
+      filteredTotalRecords: filtered.length,
+      page,
+      pageSize,
+      totalPages,
+      summary,
+      records: filtered.slice(startIdx, startIdx + pageSize),
+    };
+  }
+
+  public exportCopyAuditLogsCsv(query?: AuditLogFilterQuery): string {
+    const all = this.auditStore.getAllRecords();
+    const filtered = filterAuditRecords(all, query);
+    return exportAuditRecordsCsv(filtered);
+  }
+
+  public exportCopyAuditLogsJsonl(query?: AuditLogFilterQuery): string {
+    const all = this.auditStore.getAllRecords();
+    const filtered = filterAuditRecords(all, query);
+    return filtered.map((r) => JSON.stringify(r)).join('\n');
+  }
+
+  public getRawRuntimeLogs(query?: { q?: string; limit?: number }): RawRuntimeLogsResponse {
+    const fullText = this.auditStore.getFullRuntimeLogText();
+    const diskLines = fullText
+      ? fullText.split('\n').filter((l) => l.length > 0)
+      : [...this.recentLogs];
+    const q = (query?.q ?? '').trim().toLowerCase();
+    const matched = q ? diskLines.filter((l) => l.toLowerCase().includes(q)) : diskLines;
+    const limit = Math.min(5000, Math.max(50, Number(query?.limit ?? 1000) || 1000));
+    return {
+      ok: true,
+      totalLines: diskLines.length,
+      filteredLines: matched.length,
+      lines: matched.slice(Math.max(0, matched.length - limit)),
+    };
+  }
+
+  public exportRawRuntimeLogs(): string {
+    const full = this.auditStore.getFullRuntimeLogText();
+    return full || this.recentLogs.join('\n');
+  }
 }
 
 
