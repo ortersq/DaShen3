@@ -5,9 +5,26 @@ import {
   simulateCopyPortfolioCurve,
   type CopySimulationOptions,
 } from '../engine/performanceCurve';
+import { synthesizeTradeReplays } from '../engine/tradeReplay';
 import type { ConsoleStatus, LeaderPerformance1yResponse } from '../types/console';
 import { fmtSignedUsd, fmtUsd } from '../utils/format';
 import { LeaderCurveDetailCard, type LeaderViewMode } from './LeaderCurveDetailCard';
+
+type PerfRange = 'all' | '1y' | '90d' | '30d';
+type SynthEngine = 'fills_replay' | 'portfolio_twr';
+
+interface SynthUnifiedPoint {
+  t: number;
+  date: string;
+  portfolioEquityUsd: number;
+  portfolioReturnPct: number;
+  drawdownPct: number;
+  leaderReturnsPct: Record<string, number>;
+  weights: Record<string, number>;
+  dailyFillsCount?: number;
+  dailyCopyVolumeUsd?: number;
+  dailyCopyFeeUsd?: number;
+}
 
 interface PerformanceCurvesViewProps {
   token: string;
@@ -28,6 +45,13 @@ const LEADER_COLORS = [
   '#6366f1',
   '#84cc16',
 ];
+
+function getRangeLabel(r: PerfRange): string {
+  if (r === 'all') return '全历史';
+  if (r === '30d') return '近 30 天';
+  if (r === '90d') return '近 90 天';
+  return '近 1 年';
+}
 
 function formatCompactPct(val: number): string {
   const sign = val > 0 ? '+' : '';
@@ -63,14 +87,16 @@ export function PerformanceCurvesView({
       ? Math.round(status.account.equity ?? 2000)
       : null;
 
-  const [timeRange, setTimeRange] = useState<'all' | '1y'>('all');
-  const [leaderViewMode, setLeaderViewMode] = useState<LeaderViewMode>('bot');
+  const [timeRange, setTimeRange] = useState<PerfRange>('all');
+  const [leaderViewMode, setLeaderViewMode] = useState<LeaderViewMode>('replay');
+  const [synthEngine, setSynthEngine] = useState<SynthEngine>('fills_replay');
   const [useProtectedScale, setUseProtectedScale] = useState<boolean>(true);
   const [initialCapital, setInitialCapital] = useState<number>(configuredEquity ?? 2000);
+  const [debouncedCapital, setDebouncedCapital] = useState<number>(configuredEquity ?? 2000);
   const [simMode, setSimMode] = useState<'configured' | 'equal' | 'custom'>('configured');
   const [rebalanceMode, setRebalanceMode] =
     useState<CopySimulationOptions['rebalanceMode']>('dynamic_rebalance');
-  const [applyFeeDrag, setApplyFeeDrag] = useState<boolean>(false);
+  const [applyFeeDrag, setApplyFeeDrag] = useState<boolean>(true);
   const [customPcts, setCustomPcts] = useState<Record<string, number>>(() => {
     const init: Record<string, number> = {};
     for (const l of status.leaders) {
@@ -88,6 +114,13 @@ export function PerformanceCurvesView({
   const mainClipId = useId();
   const ddGradId = useId();
 
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedCapital(Math.max(50, Math.round(initialCapital || 2000)));
+    }, 180);
+    return () => clearTimeout(timer);
+  }, [initialCapital]);
+
   // Keep temporary custom weight editor synchronized when configured leaders change
   useEffect(() => {
     const next: Record<string, number> = {};
@@ -98,17 +131,20 @@ export function PerformanceCurvesView({
   }, [leadersKey, status.leaders]);
 
   const fetchPerformance = useCallback(
-    async (force = false, rangeOverride?: 'all' | '1y') => {
+    async (force = false, rangeOverride?: PerfRange) => {
       const targetRange = rangeOverride ?? timeRange;
       setLoading(true);
       setError('');
       try {
-        const res = await fetch(
-          `/api/leader_performance_1y?range=${targetRange}${force ? '&force=true' : ''}`,
-          {
-            headers: { Authorization: `Bearer ${token}` },
-          }
-        );
+        const params = new URLSearchParams({
+          range: targetRange,
+          capital: String(Math.max(50, Math.round(debouncedCapital || 2000))),
+          friction: applyFeeDrag ? '1' : '0',
+        });
+        if (force) params.set('force', 'true');
+        const res = await fetch(`/api/leader_performance_1y?${params.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
         const text = await res.text();
         let json: LeaderPerformance1yResponse | null = null;
         try {
@@ -118,8 +154,7 @@ export function PerformanceCurvesView({
         }
         if (!res.ok || !json || !json.ok) {
           setError(
-            json?.error ||
-              `拉取${targetRange === 'all' ? '全历史' : ' 1 年'}曲线数据失败 (HTTP ${res.status})`
+            json?.error || `拉取${getRangeLabel(targetRange)}曲线与逐笔回放数据失败 (HTTP ${res.status})`
           );
         } else {
           setData(json);
@@ -130,7 +165,7 @@ export function PerformanceCurvesView({
         setLoading(false);
       }
     },
-    [token, timeRange]
+    [token, timeRange, debouncedCapital, applyFeeDrag]
   );
 
   useEffect(() => {
@@ -213,6 +248,63 @@ export function PerformanceCurvesView({
     return out;
   }, [leaderList, simMode, customPcts, configuredWeightsInput]);
 
+  const replayByAddr = useMemo(() => {
+    const map: Record<string, NonNullable<LeaderPerformance1yResponse['tradeReplays']>[number]> = {};
+    for (const r of data?.tradeReplays ?? []) {
+      map[r.address] = r;
+    }
+    return map;
+  }, [data?.tradeReplays]);
+
+  const replayWeights = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const item of leaderList) {
+      map[item.address] = (activeWeightMap[item.address] ?? 0) / 100;
+    }
+    return map;
+  }, [leaderList, activeWeightMap]);
+
+  const activeRange: PerfRange = data?.range ?? timeRange;
+
+  const replaySynth = useMemo(() => {
+    if (!data?.tradeReplays?.length) return null;
+    return synthesizeTradeReplays(data.tradeReplays, {
+      initialCapitalUsd: initialCapital,
+      weights: replayWeights,
+      rebalanceMode,
+      jointWindow: activeRange === 'all',
+    });
+  }, [data?.tradeReplays, initialCapital, replayWeights, rebalanceMode, activeRange]);
+
+  const isReplaySynthActive =
+    synthEngine === 'fills_replay' && Boolean(replaySynth && replaySynth.points.length > 1);
+
+  const synthChartPts: SynthUnifiedPoint[] = useMemo(() => {
+    if (isReplaySynthActive && replaySynth) {
+      return replaySynth.points.map((p) => ({
+        t: p.t,
+        date: p.date,
+        portfolioEquityUsd: p.portfolioNetEquityUsd,
+        portfolioReturnPct: p.portfolioNetReturnPct,
+        drawdownPct: p.netDrawdownPct,
+        leaderReturnsPct: p.leaderNetReturnPct,
+        weights: replayWeights,
+        dailyFillsCount: p.dailyFillsCount,
+        dailyCopyVolumeUsd: p.dailyCopyVolumeUsd,
+        dailyCopyFeeUsd: p.dailyCopyFeeUsd,
+      }));
+    }
+    return (simResult?.points ?? []).map((p) => ({
+      t: p.t,
+      date: p.date,
+      portfolioEquityUsd: p.portfolioEquityUsd,
+      portfolioReturnPct: p.portfolioReturnPct,
+      drawdownPct: p.drawdownPct,
+      leaderReturnsPct: p.leaderReturnsPct,
+      weights: p.weights,
+    }));
+  }, [isReplaySynthActive, replaySynth, replayWeights, simResult]);
+
   const { globalMinT, globalMaxT } = useMemo(() => {
     if (!data || data.leaders.length === 0) {
       const now = Date.now();
@@ -232,16 +324,18 @@ export function PerformanceCurvesView({
     };
   }, [data]);
 
-  const activeRange: 'all' | '1y' = data?.range ?? timeRange;
   const globalSpanDays = Math.max(1, Math.round((globalMaxT - globalMinT) / 86400_000));
   const jointStartMs =
-    data?.jointStartMs ?? (activeTimeline.length > 0 ? activeTimeline[0].t : globalMinT);
-  const jointEndMs = data?.endMs ?? globalMaxT;
+    isReplaySynthActive && replaySynth
+      ? replaySynth.jointStartMs
+      : data?.jointStartMs ?? (activeTimeline.length > 0 ? activeTimeline[0].t : globalMinT);
+  const jointEndMs =
+    isReplaySynthActive && replaySynth ? replaySynth.endMs : data?.endMs ?? globalMaxT;
   const jointSpanDays = Math.max(1, Math.round((jointEndMs - jointStartMs) / 86400_000));
 
   // Main synthesized chart geometry (strictly time-linear X axis)
   const chartGeom = useMemo(() => {
-    const pts = simResult?.points ?? [];
+    const pts = synthChartPts;
     const width = 980;
     const mainH = 308;
     const ddH = 88;
@@ -263,7 +357,7 @@ export function PerformanceCurvesView({
         padB,
         innerW,
         innerH,
-        pts: [],
+        pts: [] as SynthUnifiedPoint[],
         tMin: 0,
         tMax: 1,
         yTicks: [] as number[],
@@ -419,7 +513,7 @@ export function PerformanceCurvesView({
       ddArea,
       ddMin: -ddMax,
     };
-  }, [simResult, yUnit, showOverlayLeaders, useLogScale, initialCapital, leaderList]);
+  }, [synthChartPts, yUnit, showOverlayLeaders, useLogScale, initialCapital, leaderList]);
 
   const activeSimIdx =
     hoverIdx !== null && chartGeom.pts[hoverIdx]
@@ -429,6 +523,15 @@ export function PerformanceCurvesView({
         : null;
   const activeSimPoint = activeSimIdx !== null ? chartGeom.pts[activeSimIdx] : null;
 
+  const reached3000Date = useMemo(
+    () => synthChartPts.find((p) => p.portfolioEquityUsd >= 3000)?.date ?? null,
+    [synthChartPts]
+  );
+  const reached4000Date = useMemo(
+    () => synthChartPts.find((p) => p.portfolioEquityUsd >= 4000)?.date ?? null,
+    [synthChartPts]
+  );
+
   const customSum = Object.values(customPcts).reduce((a, b) => a + Math.max(0, b), 0);
 
   return (
@@ -437,13 +540,11 @@ export function PerformanceCurvesView({
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-base font-semibold text-white">
-            {timeRange === 'all'
-              ? `当前配置 ${leaderList.length} 位大神全历史真实收益曲线（自第一笔交易起）& 按比例跟仓合成回测`
-              : `当前配置 ${leaderList.length} 位大神近 1 年真实收益曲线 & 按比例跟仓合成回测`}
+            当前配置 {leaderList.length} 位大神{getRangeLabel(timeRange)}逐笔真实跟单回放 & 合成净值曲线
           </h2>
           <p className="text-xs text-slate-400 mt-1">
-            直连 Hyperliquid <code className="font-mono">portfolio.allTime</code> 拼接近 30 天{' '}
-            <code className="font-mono">month</code> 高频曲线与全量链上充提账本，每位大神独立大图全维展示
+            全量分页拉取 Hyperliquid <code className="font-mono">userFillsByTime(startTime=0)</code> 每一笔真实成交，按{' '}
+            <code className="font-mono">oid</code> 归并订单并结合 <code className="font-mono">$10.5</code> 最小下单过滤、Taker 费率及滑点真实回放
             {data?.cachedAtStr ? ` · 数据快照 ${data.cachedAtStr}` : ''}
           </p>
         </div>
@@ -463,30 +564,28 @@ export function PerformanceCurvesView({
             role="group"
             aria-label="历史数据时间跨度"
           >
-            <button
-              type="button"
-              onClick={() => setTimeRange('all')}
-              disabled={loading}
-              className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap transition-colors ${
-                timeRange === 'all'
-                  ? 'bg-blue-600 text-white'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              全部历史（自第一笔交易起）
-            </button>
-            <button
-              type="button"
-              onClick={() => setTimeRange('1y')}
-              disabled={loading}
-              className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap transition-colors ${
-                timeRange === '1y'
-                  ? 'bg-blue-600 text-white'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              近 1 年（365 天）
-            </button>
+            {(
+              [
+                { id: 'all', label: '全部历史（自第一笔起）' },
+                { id: '1y', label: '近 1 年' },
+                { id: '90d', label: '近 90 天' },
+                { id: '30d', label: '近 30 天' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setTimeRange(opt.id)}
+                disabled={loading}
+                className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap transition-colors ${
+                  timeRange === opt.id
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
           </div>
           <button
             type="button"
@@ -495,11 +594,7 @@ export function PerformanceCurvesView({
             className="px-3.5 py-2 rounded-lg bg-[#101622] hover:bg-white/5 border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            {loading
-              ? '正在拉取高精数据...'
-              : timeRange === 'all'
-                ? '强制刷新全历史曲线'
-                : '强制刷新 1 年曲线'}
+            {loading ? '正在分页同步...' : `强制刷新${getRangeLabel(timeRange)}`}
           </button>
         </div>
       </div>
@@ -530,22 +625,23 @@ export function PerformanceCurvesView({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-semibold text-white">
-                  {activeRange === 'all'
-                    ? `01. ${data.leaders.length} 位大神各自全部历史高精度收益曲线与充提全记录（单核独立大图 · 自第一笔交易起）`
-                    : `01. ${data.leaders.length} 位大神各自 1 年高精度真实收益曲线与充提全记录（单核独立大图）`}
+                  {`01. ${data.leaders.length} 位大神各自${getRangeLabel(activeRange)}逐笔成交回放与充提全记录（单核独立大图）`}
                 </h3>
                 <p className="text-[11px] text-slate-400 mt-0.5">
-                  {leaderViewMode === 'bot'
-                    ? '跟单风控映射：叠加本引擎 initEquity/1.5 分母保护与充提校准，消除大神大额提盈后小余额导致的假性暴跌/暴涨'
-                    : leaderViewMode === 'pnl'
-                      ? '累计实盘盈亏 ($)：展示纯交易净盈亏走势（不受充提余数分母缩放影响），可直接核对各月赚赔与真实充提金额'
-                      : '账户裸 TWR (%)：已按精确充提时间戳校准 Modified Dietz（注：大神大额提现后若留小额余钱交易，裸 TWR 会被极小分母放大）'}
+                  {leaderViewMode === 'replay'
+                    ? '逐笔回放净收益 (%)：全量分页拉取每一笔 Hyperliquid 成交，按 oid 归并并结合 $10.5 门槛跳过、实际跟单仓位闭环与实盘手续费+滑点真实模拟'
+                    : leaderViewMode === 'bot'
+                      ? '跟单风控映射：基于账户净值快照叠加 initEquity/1.5 分母保护与充提校准，消除大神大额提盈后小余额导致的假性暴跌/暴涨'
+                      : leaderViewMode === 'pnl'
+                        ? '累计实盘盈亏 ($)：展示纯交易净盈亏走势（不受充提余数分母缩放影响），可直接核对各月赚赔与真实充提金额'
+                        : '账户裸 TWR (%)：已按精确充提时间戳校准 Modified Dietz（注：大神大额提现后若留小额余钱交易，裸 TWR 会被极小分母放大）'}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-3">
-                <div className="flex items-center gap-1 p-1 bg-[#101622] border border-white/10 rounded-lg text-xs">
+                <div className="flex flex-wrap items-center gap-1 p-1 bg-[#101622] border border-white/10 rounded-lg text-xs">
                   {(
                     [
+                      { id: 'replay', label: '逐笔回放净收益 (%)' },
                       { id: 'bot', label: '跟单风控映射 (%)' },
                       { id: 'pnl', label: '累计实盘盈亏 ($)' },
                       { id: 'raw', label: '账户裸 TWR (%)' },
@@ -568,7 +664,7 @@ export function PerformanceCurvesView({
                 <span className="text-xs text-slate-400 font-mono tabular-nums whitespace-nowrap">
                   {activeRange === 'all'
                     ? `各自首笔起 ~ ${formatUtc8Date(globalMaxT)}（最长 ${globalSpanDays} 天）`
-                    : `${formatUtc8Date(globalMinT)} ~ ${formatUtc8Date(globalMaxT)}（365 天）`}
+                    : `${formatUtc8Date(globalMinT)} ~ ${formatUtc8Date(globalMaxT)}（${getRangeLabel(activeRange)}）`}
                 </span>
               </div>
             </div>
@@ -584,6 +680,7 @@ export function PerformanceCurvesView({
                   <LeaderCurveDetailCard
                     key={leader.address}
                     leader={leader}
+                    replay={replayByAddr[leader.address]}
                     color={meta.color}
                     role={meta.role}
                     weightPct={activeWeightMap[leader.address] ?? meta.defaultPct}
@@ -599,23 +696,52 @@ export function PerformanceCurvesView({
           </section>
 
           {/* Section 2: Synthesized Proportional Copy-Trading Curve */}
-          {simResult && (
+          {(isReplaySynthActive || simResult) && (
             <section className="bg-[#101622] border border-white/10 rounded-xl p-5 space-y-5">
               {/* Top Title + View Toggles */}
               <div className="flex flex-wrap items-start justify-between gap-4 border-b border-white/10 pb-4">
                 <div>
                   <h3 className="text-sm font-semibold text-white">
-                    {activeRange === 'all'
-                      ? `02. 合成按比例跟仓全周期收益曲线（${leaderList.length} 核同台联合回测）`
-                      : `02. 合成按比例跟仓 1 年收益曲线（${leaderList.length} 核组合回测）`}
+                    {`02. 合成按比例跟仓${getRangeLabel(activeRange)}收益曲线（${leaderList.length} 核同台联合回测 · ${
+                      isReplaySynthActive ? '逐笔成交回放引擎' : 'Portfolio 净值快照对照'
+                    }）`}
                   </h3>
                   <p className="text-xs text-slate-400 mt-1">
-                    {activeRange === 'all'
-                      ? `当前组合 ${leaderList.map((l) => l.name).join(' + ')} 共同在线周期为 ${formatUtc8Date(jointStartMs)} ~ ${formatUtc8Date(jointEndMs)}（共 ${jointSpanDays} 天）`
-                      : `模拟在过去 365 天按选定配比同步跟随所选 ${leaderList.length} 位大神的组合净值与最大回撤表现`}
+                    {`当前组合 ${leaderList.map((l) => l.name).join(' + ')} ${
+                      activeRange === 'all' ? '共同在线周期为' : '回放周期为'
+                    } ${formatUtc8Date(jointStartMs)} ~ ${formatUtc8Date(jointEndMs)}（共 ${jointSpanDays} 天）`}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  <div
+                    className="flex items-center gap-1 p-1 bg-[#090d14] border border-white/10 rounded-lg text-xs"
+                    role="group"
+                    aria-label="合成回测引擎切换"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setSynthEngine('fills_replay')}
+                      className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap transition-colors ${
+                        synthEngine === 'fills_replay'
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      逐笔真实回放引擎
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSynthEngine('portfolio_twr')}
+                      className={`px-2.5 py-1 rounded-md font-medium whitespace-nowrap transition-colors ${
+                        synthEngine === 'portfolio_twr'
+                          ? 'bg-blue-600 text-white'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Portfolio 快照对照
+                    </button>
+                  </div>
+
                   <div className="flex items-center gap-1 p-1 bg-[#090d14] border border-white/10 rounded-lg text-xs">
                     <button
                       type="button"
@@ -741,17 +867,19 @@ export function PerformanceCurvesView({
 
                 {/* Rebalance + Fee + Protection Floor */}
                 <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setUseProtectedScale((v) => !v)}
-                    className={`px-2.5 py-1.5 rounded-md border whitespace-nowrap transition-colors ${
-                      useProtectedScale
-                        ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
-                        : 'bg-[#090d14] border-white/10 text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    {useProtectedScale ? '分母保护: 已开启 (initEq/1.5)' : '分母保护: 已关闭 (裸TWR)'}
-                  </button>
+                  {!isReplaySynthActive && (
+                    <button
+                      type="button"
+                      onClick={() => setUseProtectedScale((v) => !v)}
+                      className={`px-2.5 py-1.5 rounded-md border whitespace-nowrap transition-colors ${
+                        useProtectedScale
+                          ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                          : 'bg-[#090d14] border-white/10 text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {useProtectedScale ? '分母保护: 已开启 (initEq/1.5)' : '分母保护: 已关闭 (裸TWR)'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() =>
@@ -779,7 +907,11 @@ export function PerformanceCurvesView({
                         : 'bg-[#090d14] border-white/10 text-slate-300 hover:text-white'
                     }`}
                   >
-                    {applyFeeDrag ? '已扣保守费率 (-1.45%/月)' : '原始链上毛收益'}
+                    {applyFeeDrag
+                      ? isReplaySynthActive
+                        ? '实盘费率+滑点: 4.5/7bps+2bps'
+                        : '已扣保守费率 (-1.45%/月)'
+                      : '零磨损毛收益对照'}
                   </button>
                 </div>
               </div>
@@ -832,54 +964,111 @@ export function PerformanceCurvesView({
               )}
 
               {/* 4-Column Quantitative Summary Strip */}
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-                <div>
-                  <div className="text-xs text-slate-400">
-                    {activeRange === 'all' ? '同台全周期模拟期末净值' : '1 年模拟期末净值'}
+              {isReplaySynthActive && replaySynth ? (
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div>
+                    <div className="text-xs text-slate-400">
+                      {getRangeLabel(activeRange)}模拟期末净值 ({applyFeeDrag ? '扣费+滑点后' : '零磨损'})
+                    </div>
+                    <div className="text-xl font-bold font-mono tabular-nums text-white mt-1">
+                      {fmtUsd(replaySynth.finalNetEquityUsd)}
+                    </div>
+                    <div className="text-xs font-mono tabular-nums text-emerald-400 mt-0.5">
+                      净盈利 {fmtSignedUsd(replaySynth.finalNetEquityUsd - replaySynth.initialCapitalUsd)} · 毛净值{' '}
+                      {fmtUsd(replaySynth.finalGrossEquityUsd, 0)}
+                    </div>
                   </div>
-                  <div className="text-xl font-bold font-mono tabular-nums text-white mt-1">
-                    {fmtUsd(simResult.finalEquityUsd)}
+                  <div>
+                    <div className="text-xs text-slate-400">逐笔回放合成净收益率</div>
+                    <div
+                      className={`text-xl font-bold font-mono tabular-nums mt-1 ${
+                        replaySynth.netReturnPct >= 0 ? 'text-emerald-400' : 'text-red-400'
+                      }`}
+                    >
+                      {formatCompactPct(replaySynth.netReturnPct)}
+                    </div>
+                    <div className="text-xs font-mono tabular-nums text-slate-400 mt-0.5">
+                      毛收益 {formatCompactPct(replaySynth.grossReturnPct)} · 起投{' '}
+                      {fmtUsd(replaySynth.initialCapitalUsd, 0)} ·{' '}
+                      {leaderList.map((l) => (activeWeightMap[l.address] ?? 0).toFixed(0)).join('/')}
+                    </div>
                   </div>
-                  <div className="text-xs font-mono tabular-nums text-emerald-400 mt-0.5">
-                    净盈利 {fmtSignedUsd(simResult.netProfitUsd)}
+                  <div>
+                    <div className="text-xs text-slate-400">合成历史最大回撤</div>
+                    <div className="text-xl font-bold font-mono tabular-nums text-red-400 mt-1">
+                      -{replaySynth.netMaxDrawdownPct.toFixed(1)}%
+                    </div>
+                    <div className="text-xs font-mono tabular-nums text-slate-400 mt-0.5">
+                      Calmar {replaySynth.netCalmarRatio.toFixed(2)} · 胜日率 {replaySynth.winDayRatePct}% (
+                      {replaySynth.positiveDays}/{replaySynth.totalDays}天)
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-slate-400">全量逐笔重放 & 磨损审计</div>
+                    <div className="text-xl font-bold font-mono tabular-nums text-white mt-1">
+                      {replaySynth.totalFills.toLocaleString()}{' '}
+                      <span className="text-xs font-normal text-slate-400">
+                        笔 ({replaySynth.totalOrders.toLocaleString()} 单)
+                      </span>
+                    </div>
+                    <div className="text-xs font-mono tabular-nums text-slate-400 mt-0.5">
+                      $10.5直通率 {replaySynth.passRateOrderPct}% · 磨损{' '}
+                      <span className="text-amber-300">
+                        -{fmtUsd(replaySynth.totalCopyFeesUsd + replaySynth.totalCopySlippageUsd, 1)}
+                      </span>
+                    </div>
                   </div>
                 </div>
-                <div>
-                  <div className="text-xs text-slate-400">
-                    {activeRange === 'all' ? '合成同台累计收益率' : '合成 1 年累计收益率'}
+              ) : simResult ? (
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div>
+                    <div className="text-xs text-slate-400">
+                      {getRangeLabel(activeRange)}模拟期末净值
+                    </div>
+                    <div className="text-xl font-bold font-mono tabular-nums text-white mt-1">
+                      {fmtUsd(simResult.finalEquityUsd)}
+                    </div>
+                    <div className="text-xs font-mono tabular-nums text-emerald-400 mt-0.5">
+                      净盈利 {fmtSignedUsd(simResult.netProfitUsd)}
+                    </div>
                   </div>
-                  <div
-                    className={`text-xl font-bold font-mono tabular-nums mt-1 ${
-                      simResult.totalReturnPct >= 0 ? 'text-emerald-400' : 'text-red-400'
-                    }`}
-                  >
-                    {formatCompactPct(simResult.totalReturnPct)}
+                  <div>
+                    <div className="text-xs text-slate-400">
+                      {getRangeLabel(activeRange)}合成累计收益率
+                    </div>
+                    <div
+                      className={`text-xl font-bold font-mono tabular-nums mt-1 ${
+                        simResult.totalReturnPct >= 0 ? 'text-emerald-400' : 'text-red-400'
+                      }`}
+                    >
+                      {formatCompactPct(simResult.totalReturnPct)}
+                    </div>
+                    <div className="text-xs font-mono tabular-nums text-slate-400 mt-0.5">
+                      起投 {fmtUsd(simResult.initialCapitalUsd, 0)} ·{' '}
+                      {leaderList.map((l) => (activeWeightMap[l.address] ?? 0).toFixed(0)).join('/')}
+                    </div>
                   </div>
-                  <div className="text-xs font-mono tabular-nums text-slate-400 mt-0.5">
-                    起投 {fmtUsd(simResult.initialCapitalUsd, 0)} ·{' '}
-                    {leaderList.map((l) => (activeWeightMap[l.address] ?? 0).toFixed(0)).join('/')}
+                  <div>
+                    <div className="text-xs text-slate-400">合成历史最大回撤</div>
+                    <div className="text-xl font-bold font-mono tabular-nums text-red-400 mt-1">
+                      -{simResult.maxDrawdownPct.toFixed(1)}%
+                    </div>
+                    <div className="text-xs font-mono tabular-nums text-slate-400 mt-0.5">
+                      收益回撤比 (Calmar) {simResult.calmarRatio.toFixed(1)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-slate-400">周期胜率 & 极端波动</div>
+                    <div className="text-xl font-bold font-mono tabular-nums text-white mt-1">
+                      {simResult.winPeriodRatePct}%
+                    </div>
+                    <div className="text-xs font-mono tabular-nums text-slate-400 mt-0.5">
+                      {simResult.positivePeriods}/{simResult.totalPeriods} 期盈利 · 最差{' '}
+                      <span className="text-red-400">{simResult.worstPeriodPct.toFixed(1)}%</span>
+                    </div>
                   </div>
                 </div>
-                <div>
-                  <div className="text-xs text-slate-400">合成历史最大回撤</div>
-                  <div className="text-xl font-bold font-mono tabular-nums text-red-400 mt-1">
-                    -{simResult.maxDrawdownPct.toFixed(1)}%
-                  </div>
-                  <div className="text-xs font-mono tabular-nums text-slate-400 mt-0.5">
-                    收益回撤比 (Calmar) {simResult.calmarRatio.toFixed(1)}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-xs text-slate-400">周期胜率 & 极端波动</div>
-                  <div className="text-xl font-bold font-mono tabular-nums text-white mt-1">
-                    {simResult.winPeriodRatePct}%
-                  </div>
-                  <div className="text-xs font-mono tabular-nums text-slate-400 mt-0.5">
-                    {simResult.positivePeriods}/{simResult.totalPeriods} 期盈利 · 最差{' '}
-                    <span className="text-red-400">{simResult.worstPeriodPct.toFixed(1)}%</span>
-                  </div>
-                </div>
-              </div>
+              ) : null}
 
               {/* Hover Inspector Line */}
               <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-[#090d14] border border-white/8 text-xs font-mono tabular-nums">
@@ -914,6 +1103,16 @@ export function PerformanceCurvesView({
                       {activeSimPoint ? `-${activeSimPoint.drawdownPct.toFixed(1)}%` : '--'}
                     </strong>
                   </span>
+                  {isReplaySynthActive && activeSimPoint && (
+                    <>
+                      <span aria-hidden="true" className="text-slate-600">·</span>
+                      <span className="text-slate-300">
+                        当日成交 {activeSimPoint.dailyFillsCount ?? 0} 笔 · 跟单额{' '}
+                        {fmtUsd(activeSimPoint.dailyCopyVolumeUsd ?? 0, 0)} · 手续费{' '}
+                        {fmtUsd(activeSimPoint.dailyCopyFeeUsd ?? 0, 2)}
+                      </span>
+                    </>
+                  )}
                 </div>
                 {activeSimPoint && (
                   <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
@@ -1083,7 +1282,12 @@ export function PerformanceCurvesView({
                       合成组合水下回撤走势（从历史最高净值跌落的幅度，0% = 刚创新高）
                     </span>
                     <span className="font-mono tabular-nums text-red-400">
-                      最大回撤 -{simResult.maxDrawdownPct.toFixed(1)}%
+                      最大回撤 -
+                      {(isReplaySynthActive && replaySynth
+                        ? replaySynth.netMaxDrawdownPct
+                        : simResult?.maxDrawdownPct ?? 0
+                      ).toFixed(1)}
+                      %
                     </span>
                   </div>
                   <svg
@@ -1162,21 +1366,19 @@ export function PerformanceCurvesView({
                     ))}
                 </div>
                 <div className="text-[11px] font-mono tabular-nums">
-                  {simResult.reached3000Date
-                    ? `达成 $3,000 里程碑日期: ${simResult.reached3000Date}`
+                  {reached3000Date
+                    ? `达成 $3,000 里程碑日期: ${reached3000Date}`
                     : '未达 $3,000 线'}
                   {' · '}
-                  {simResult.reached4000Date
-                    ? `达成 $4,000 全回本线: ${simResult.reached4000Date}`
+                  {reached4000Date
+                    ? `达成 $4,000 里程碑日期: ${reached4000Date}`
                     : '未达 $4,000 线'}
                 </div>
               </div>
               <p className="text-[11px] text-slate-500 leading-relaxed">
-                说明：依据 Hyperliquid 主网公开 <code className="font-mono">portfolio.allTime</code>、近 30 天{' '}
-                <code className="font-mono">month</code> 与{' '}
-                <code className="font-mono">userNonFundingLedgerUpdates</code>{' '}
-                {activeRange === 'all' ? '全历史' : '过去 365 天'}充提流水，按精确时间加权 Modified Dietz
-                算法剥离充提干扰；默认开启本引擎实盘 <code className="font-mono">initEquity / 1.5</code> 分母保护，防止大神提盈余钱交易造成的超比例放大或假性暴跌，历史回测不代表未来实盘收益。
+                {isReplaySynthActive
+                  ? `说明：「逐笔真实回放引擎」通过 Hyperliquid userFillsByTime(startTime=0, aggregateByTime=false) 分页拉取全量成交并按 oid 归并订单，结合实时资产净值比与本引擎 $10.5 最小下单门槛跳过、持仓闭环比例缩放，并在每笔模拟跟单成交上扣减零售端 Taker 手续费（Crypto 4.5 bps / XYZ 7.0 bps）与 2.0 bps 滑点磨损。历史回放不代表未来实盘收益。`
+                  : `说明：依据 Hyperliquid 主网公开 portfolio.allTime、近 30 天 month 与 userNonFundingLedgerUpdates ${getRangeLabel(activeRange)}充提流水，按精确时间加权 Modified Dietz 算法剥离充提干扰；开启 initEquity / 1.5 分母保护以对冲大额提盈放大偏差，历史回测不代表未来实盘收益。`}
               </p>
             </section>
           )}

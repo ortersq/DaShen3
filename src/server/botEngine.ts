@@ -41,9 +41,15 @@ import {
   parseLedgerCashflows,
   type Leader1yStats,
 } from '../engine/performanceCurve';
+import {
+  replayLeaderFills,
+  type LeaderTradeReplayStats,
+} from '../engine/tradeReplay';
+import { LeaderFillsStore, type StoredRawFill } from './fillsStore';
 import type {
   DetailedTradeFill,
   DetailedTradesResponse,
+  LeaderFillCoverage,
   LeaderPerformance1yResponse,
   LeaderTradesSummary,
 } from '../types/console';
@@ -254,19 +260,29 @@ export class HyperliquidCopyEngine {
   private isFlushing = false;
   private isPolling = false;
   private started = false;
+  private fillsStore = new LeaderFillsStore();
+  private portfolioHistoryCache = new Map<
+    string,
+    {
+      timestamp: number;
+      port: any[];
+      ledgerEvents: any[];
+    }
+  >();
   private detailedTradesCache: {
     timestamp: number;
     days: number;
-    data: DetailedTradesResponse;
+    allTrades: DetailedTradeFill[];
+    summaryAll: LeaderTradesSummary;
+    summaries: Record<string, LeaderTradesSummary>;
+    coverageByLeader: Record<string, LeaderFillCoverage>;
   } | null = null;
-  private performance1yCache: Partial<
-    Record<
-      'all' | '1y',
-      {
-        timestamp: number;
-        data: LeaderPerformance1yResponse;
-      }
-    >
+  private performance1yCache: Record<
+    string,
+    {
+      timestamp: number;
+      data: LeaderPerformance1yResponse;
+    }
   > = {};
 
   constructor() {
@@ -2246,21 +2262,88 @@ export class HyperliquidCopyEngine {
     return `${diffDay}天前`;
   }
 
-  public async getLeaderDetailedTrades(
-    days: number = 30,
-    force: boolean = false
-  ): Promise<DetailedTradesResponse> {
+  private mapStoredFillToDetailed(
+    f: StoredRawFill,
+    leader: { address: string; name: string },
+    now: number
+  ): DetailedTradeFill {
+    const px = Number(f.px ?? 0);
+    const sz = Number(f.sz ?? 0);
+    const notional = Number((px * sz).toFixed(2));
+    const closedPnl = Number(Number(f.closedPnl ?? 0).toFixed(4));
+    const fee = Number(Number(f.fee ?? 0).toFixed(4));
+    const feeToken = String(f.feeToken || 'USDC');
+    const feeRateBps = notional > 0 ? Number(((fee / notional) * 10000).toFixed(2)) : 0;
+    const startPosition = Number(Number(f.startPosition ?? 0).toFixed(4));
+    const side = f.side === 'B' ? 'B' : 'A';
+    const endPosition = Number((startPosition + (side === 'B' ? sz : -sz)).toFixed(4));
+    const crossed = Boolean(f.crossed);
+    const rawDir = String(f.dir || '');
+    let action: '开多' | '平多' | '开空' | '平空' | '其他' = '其他';
+    const sideLabel: '买入' | '卖出' = side === 'B' ? '买入' : '卖出';
+
+    if (rawDir.includes('Open Long')) action = '开多';
+    else if (rawDir.includes('Close Long')) action = '平多';
+    else if (rawDir.includes('Open Short')) action = '开空';
+    else if (rawDir.includes('Close Short')) action = '平空';
+    else if (side === 'B') action = startPosition >= 0 ? '开多' : '平空';
+    else if (side === 'A') action = startPosition <= 0 ? '开空' : '平多';
+
+    const fillTime = Number(f.time ?? now);
+    const hash = String(f.hash ?? '');
+
+    return {
+      leaderAddress: leader.address,
+      leaderName: leader.name,
+      coin: String(f.coin ?? ''),
+      isXyz: String(f.coin ?? '').includes(':'),
+      side,
+      sideLabel,
+      dir: rawDir || action,
+      action,
+      px,
+      sz,
+      notional,
+      time: fillTime,
+      timeStr: this.formatDateTimeTz8(new Date(fillTime)),
+      relativeTime: this.formatRelativeTime(fillTime, now),
+      startPosition,
+      endPosition,
+      closedPnl,
+      hasPnl: Math.abs(closedPnl) > 0.0001,
+      fee,
+      feeToken,
+      feeRateBps,
+      crossed,
+      oid: Number(f.oid ?? 0),
+      tid: f.tid ?? '',
+      hash,
+      twapId: f.twapId ?? null,
+      explorerUrl: hash ? `https://app.hyperliquid.xyz/explorer/tx/${hash}` : '',
+    };
+  }
+
+  private async ensureDetailedTradesBase(
+    days: number,
+    force: boolean
+  ): Promise<{
+    timestamp: number;
+    allTrades: DetailedTradeFill[];
+    summaryAll: LeaderTradesSummary;
+    summaries: Record<string, LeaderTradesSummary>;
+    coverageByLeader: Record<string, LeaderFillCoverage>;
+  }> {
     const now = Date.now();
     if (
       !force &&
       this.detailedTradesCache &&
       this.detailedTradesCache.days === days &&
-      now - this.detailedTradesCache.timestamp < 60_000
+      now - this.detailedTradesCache.timestamp < 90_000
     ) {
-      return this.detailedTradesCache.data;
+      return this.detailedTradesCache;
     }
 
-    const startTime = now - days * 24 * 3600 * 1000;
+    const startTime = days > 0 ? now - days * 24 * 3600 * 1000 : 0;
     const leadersToFetch = this.getOrderedLeaders().map((cfg) => ({
       address: cfg.address,
       name: cfg.name,
@@ -2268,117 +2351,241 @@ export class HyperliquidCopyEngine {
 
     const allTrades: DetailedTradeFill[] = [];
     const summaries: Record<string, LeaderTradesSummary> = {};
+    const coverageByLeader: Record<string, LeaderFillCoverage> = {};
 
     await Promise.all(
       leadersToFetch.map(async (leader) => {
         try {
-          const rawFills = (await this.infoClient.userFillsByTime({
-            user: leader.address,
-            startTime,
-            aggregateByTime: false,
-          })) as any[];
+          const synced = await this.fillsStore.syncLeaderFullFills(
+            this.infoClient,
+            leader.address,
+            { maxWaitFreshMs: force ? 0 : 120_000 }
+          );
+          const fullFills = synced.fills;
+          const scopedFills =
+            startTime > 0 ? fullFills.filter((f) => f.time >= startTime) : fullFills;
 
-          const leaderTrades: DetailedTradeFill[] = (rawFills || []).map((f) => {
-            const px = Number(f.px ?? 0);
-            const sz = Number(f.sz ?? 0);
-            const notional = Number((px * sz).toFixed(2));
-            const closedPnl = Number(Number(f.closedPnl ?? 0).toFixed(4));
-            const fee = Number(Number(f.fee ?? 0).toFixed(4));
-            const feeToken = String(f.feeToken || 'USDC');
-            const feeRateBps = notional > 0 ? Number(((fee / notional) * 10000).toFixed(2)) : 0;
-            const startPosition = Number(Number(f.startPosition ?? 0).toFixed(4));
-            const side = f.side === 'B' ? 'B' : 'A';
-            const endPosition = Number((startPosition + (side === 'B' ? sz : -sz)).toFixed(4));
-            const crossed = Boolean(f.crossed);
-            const rawDir = String(f.dir || '');
-            let action: '开多' | '平多' | '开空' | '平空' | '其他' = '其他';
-            const sideLabel: '买入' | '卖出' = side === 'B' ? '买入' : '卖出';
+          const leaderTrades = scopedFills
+            .map((f) => this.mapStoredFillToDetailed(f, leader, now))
+            .sort((a, b) => b.time - a.time);
 
-            if (rawDir.includes('Open Long')) action = '开多';
-            else if (rawDir.includes('Close Long')) action = '平多';
-            else if (rawDir.includes('Open Short')) action = '开空';
-            else if (rawDir.includes('Close Short')) action = '平空';
-            else if (side === 'B') action = startPosition >= 0 ? '开多' : '平空';
-            else if (side === 'A') action = startPosition <= 0 ? '开空' : '平多';
-
-            const fillTime = Number(f.time ?? now);
-            const hash = String(f.hash ?? '');
-
-            return {
-              leaderAddress: leader.address,
-              leaderName: leader.name,
-              coin: String(f.coin ?? ''),
-              isXyz: String(f.coin ?? '').includes(':'),
-              side,
-              sideLabel,
-              dir: rawDir || action,
-              action,
-              px,
-              sz,
-              notional,
-              time: fillTime,
-              timeStr: this.formatDateTimeTz8(new Date(fillTime)),
-              relativeTime: this.formatRelativeTime(fillTime, now),
-              startPosition,
-              endPosition,
-              closedPnl,
-              hasPnl: Math.abs(closedPnl) > 0.0001,
-              fee,
-              feeToken,
-              feeRateBps,
-              crossed,
-              oid: Number(f.oid ?? 0),
-              tid: f.tid ?? '',
-              hash,
-              twapId: f.twapId ?? null,
-              explorerUrl: hash ? `https://app.hyperliquid.xyz/explorer/tx/${hash}` : '',
-            };
-          });
-
-          leaderTrades.sort((a, b) => b.time - a.time);
           allTrades.push(...leaderTrades);
-
           summaries[leader.address] = this.calculateTradesSummary(
             leader.address,
             leader.name,
             leaderTrades
           );
+          coverageByLeader[leader.address] = {
+            firstFillDate:
+              fullFills.length > 0
+                ? this.formatDateTimeTz8(new Date(fullFills[0].time)).slice(0, 10)
+                : '--',
+            lastFillDate:
+              fullFills.length > 0
+                ? this.formatDateTimeTz8(new Date(fullFills[fullFills.length - 1].time)).slice(0, 10)
+                : '--',
+            totalFills: fullFills.length,
+            windowFills: leaderTrades.length,
+          };
         } catch (err) {
-          console.error(`Failed to fetch 30d fills for leader ${leader.name}:`, err);
+          console.error(`Failed to fetch fills for leader ${leader.name}:`, err);
           summaries[leader.address] = this.calculateTradesSummary(
             leader.address,
             leader.name,
             []
           );
+          coverageByLeader[leader.address] = {
+            firstFillDate: '--',
+            lastFillDate: '--',
+            totalFills: 0,
+            windowFills: 0,
+          };
         }
       })
     );
 
     allTrades.sort((a, b) => b.time - a.time);
-
-    const summaryAll = this.calculateTradesSummary(
-      'all',
-      '全部大神汇总',
-      allTrades
-    );
-
-    const result: DetailedTradesResponse = {
-      ok: true,
-      days,
-      cachedAt: now,
-      cachedAtStr: this.formatDateTimeTz8(new Date(now)),
-      summaryAll,
-      summaries,
-      trades: allTrades,
-    };
+    const summaryAll = this.calculateTradesSummary('all', '全部大神汇总', allTrades);
 
     this.detailedTradesCache = {
       timestamp: now,
       days,
-      data: result,
+      allTrades,
+      summaryAll,
+      summaries,
+      coverageByLeader,
     };
 
-    return result;
+    return this.detailedTradesCache;
+  }
+
+  private filterAndSortDetailedTrades(
+    trades: DetailedTradeFill[],
+    filters?: {
+      leader?: string;
+      market?: string;
+      action?: string;
+      execution?: string;
+      q?: string;
+      sort?: string;
+    }
+  ): DetailedTradeFill[] {
+    let list = trades;
+    const leader = filters?.leader ?? 'all';
+    const market = filters?.market ?? 'all';
+    const action = filters?.action ?? 'all';
+    const execution = filters?.execution ?? 'all';
+    const q = (filters?.q ?? '').trim().toLowerCase();
+    const sortBy = filters?.sort ?? 'time_desc';
+
+    if (leader && leader !== 'all') {
+      list = list.filter((t) => t.leaderAddress === leader);
+    }
+    if (market === 'main') {
+      list = list.filter((t) => !t.isXyz);
+    } else if (market === 'xyz') {
+      list = list.filter((t) => t.isXyz);
+    }
+
+    if (action === 'open_long') list = list.filter((t) => t.action === '开多');
+    else if (action === 'close_long') list = list.filter((t) => t.action === '平多');
+    else if (action === 'open_short') list = list.filter((t) => t.action === '开空');
+    else if (action === 'close_short') list = list.filter((t) => t.action === '平空');
+    else if (action === 'has_pnl') list = list.filter((t) => t.hasPnl);
+    else if (action === 'profit') list = list.filter((t) => t.closedPnl > 0.0001);
+    else if (action === 'loss') list = list.filter((t) => t.closedPnl < -0.0001);
+
+    if (execution === 'taker') list = list.filter((t) => t.crossed);
+    else if (execution === 'maker') list = list.filter((t) => !t.crossed);
+
+    if (q) {
+      list = list.filter(
+        (t) =>
+          t.coin.toLowerCase().includes(q) ||
+          String(t.oid).includes(q) ||
+          String(t.tid).includes(q) ||
+          t.hash.toLowerCase().includes(q) ||
+          t.action.includes(q) ||
+          t.leaderName.toLowerCase().includes(q)
+      );
+    }
+
+    if (sortBy === 'time_desc') {
+      return list === trades ? list : [...list].sort((a, b) => b.time - a.time);
+    }
+    const sorted = [...list];
+    if (sortBy === 'time_asc') sorted.sort((a, b) => a.time - b.time);
+    else if (sortBy === 'notional_desc') sorted.sort((a, b) => b.notional - a.notional);
+    else if (sortBy === 'pnl_desc') sorted.sort((a, b) => b.closedPnl - a.closedPnl);
+    else if (sortBy === 'pnl_asc') sorted.sort((a, b) => a.closedPnl - b.closedPnl);
+    return sorted;
+  }
+
+  public async getLeaderDetailedTrades(
+    days: number = 30,
+    force: boolean = false,
+    query?: {
+      leader?: string;
+      market?: string;
+      action?: string;
+      execution?: string;
+      q?: string;
+      sort?: string;
+      page?: number;
+      pageSize?: number;
+    }
+  ): Promise<DetailedTradesResponse> {
+    const base = await this.ensureDetailedTradesBase(days, force);
+    const filtered = this.filterAndSortDetailedTrades(base.allTrades, query);
+    const pageSize = Math.min(200, Math.max(10, Number(query?.pageSize ?? 50)));
+    const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    const page = Math.min(totalPages, Math.max(1, Number(query?.page ?? 1)));
+    const startIdx = (page - 1) * pageSize;
+    const pagedTrades = filtered.slice(startIdx, startIdx + pageSize);
+
+    return {
+      ok: true,
+      days,
+      cachedAt: base.timestamp,
+      cachedAtStr: this.formatDateTimeTz8(new Date(base.timestamp)),
+      totalAvailableTrades: base.allTrades.length,
+      filteredTotalTrades: filtered.length,
+      page,
+      pageSize,
+      totalPages,
+      coverageByLeader: base.coverageByLeader,
+      summaryAll: base.summaryAll,
+      summaries: base.summaries,
+      trades: pagedTrades,
+    };
+  }
+
+  public async exportLeaderDetailedTradesCsv(
+    days: number = 30,
+    query?: {
+      leader?: string;
+      market?: string;
+      action?: string;
+      execution?: string;
+      q?: string;
+      sort?: string;
+    }
+  ): Promise<string> {
+    const base = await this.ensureDetailedTradesBase(days, false);
+    const filtered = this.filterAndSortDetailedTrades(base.allTrades, query);
+    const headers = [
+      '时间(UTC+8)',
+      '大神名称',
+      '大神地址',
+      '市场分类',
+      '交易币种',
+      '操作动作',
+      '买卖方向',
+      '成交均价(USD)',
+      '成交数量',
+      '名义成交价值(USD)',
+      '初始仓位',
+      '成交后仓位',
+      '已实现盈亏(USD)',
+      '手续费(USD)',
+      '手续费币种',
+      '费率(bps)',
+      '撮合类型(Taker/Maker)',
+      '订单ID(oid)',
+      '成交ID(tid)',
+      '区块交易哈希(hash)',
+      '区块浏览器链接',
+    ];
+
+    const lines = [headers.join(',')];
+    for (const t of filtered) {
+      lines.push(
+        [
+          `"${t.timeStr}"`,
+          `"${t.leaderName.replace(/"/g, '""')}"`,
+          `"${t.leaderAddress}"`,
+          `"${t.isXyz ? 'XYZ美股合约' : '主合约'}"`,
+          `"${t.coin}"`,
+          `"${t.action}"`,
+          `"${t.sideLabel}"`,
+          t.px,
+          t.sz,
+          t.notional,
+          t.startPosition,
+          t.endPosition,
+          t.closedPnl,
+          t.fee,
+          `"${t.feeToken}"`,
+          t.feeRateBps,
+          `"${t.crossed ? 'Taker(市价)' : 'Maker(挂单)'}"`,
+          `"${t.oid}"`,
+          `"${t.tid}"`,
+          `"${t.hash}"`,
+          `"${t.explorerUrl}"`,
+        ].join(',')
+      );
+    }
+    return '\uFEFF' + lines.join('\n');
   }
 
   private calculateTradesSummary(
@@ -2449,36 +2656,72 @@ export class HyperliquidCopyEngine {
 
   public async getLeaderPerformance1y(
     force: boolean = false,
-    range: 'all' | '1y' = 'all'
+    range: 'all' | '1y' | '90d' | '30d' = 'all',
+    options?: {
+      initialCapitalUsd?: number;
+      applyFriction?: boolean;
+    }
   ): Promise<LeaderPerformance1yResponse> {
     const now = Date.now();
-    const cached = this.performance1yCache[range];
-    if (!force && cached && now - cached.timestamp < 300_000) {
+    const initialCapitalUsd = Math.max(50, Math.round(Number(options?.initialCapitalUsd) || 2000));
+    const applyFriction = options?.applyFriction !== false;
+    const cacheKey = `${range}:${initialCapitalUsd}:${applyFriction ? 1 : 0}`;
+    const cached = this.performance1yCache[cacheKey];
+    if (!force && cached && now - cached.timestamp < 180_000) {
       return cached.data;
     }
 
     const endMs = now;
     const isAll = range === 'all';
-    const windowStartMs = isAll ? 0 : endMs - 365 * 24 * 3600 * 1000;
+    const rangeDays = range === '30d' ? 30 : range === '90d' ? 90 : 365;
+    const windowStartMs = isAll ? 0 : endMs - rangeDays * 24 * 3600 * 1000;
     const ledgerFetchStart = isAll ? 0 : windowStartMs - 60 * 86400_000;
     let successCount = 0;
 
-    const leaders: Leader1yStats[] = await Promise.all(
-      this.getOrderedLeaders().map(async (cfg) => {
+    const orderedLeaders = this.getOrderedLeaders();
+    const weightSum = orderedLeaders.reduce((acc, c) => acc + Math.max(0, c.triWeight), 0) || 1;
+
+    const leaderResults = await Promise.all(
+      orderedLeaders.map(async (cfg) => {
         const floorEquity =
           cfg.initEquity > 0 ? cfg.initEquity / ENGINE_CONSTANTS.MAX_RATIO_MULT : undefined;
+        const allocatedUsd = initialCapitalUsd * (Math.max(0, cfg.triWeight) / weightSum);
         try {
-          const [port, ledgerEvents] = await Promise.all([
-            this.infoClient.portfolio({ user: cfg.address }),
-            this.infoClient
-              .userNonFundingLedgerUpdates({
-                user: cfg.address,
-                startTime: ledgerFetchStart,
-              })
-              .catch(() => []),
+          const portKey = `${cfg.address.toLowerCase()}:${isAll ? 'all' : 'win'}`;
+          const portCached = this.portfolioHistoryCache.get(portKey);
+          const portValid = !force && portCached && now - portCached.timestamp < 180_000;
+
+          const [portAndLedger, syncedFills] = await Promise.all([
+            portValid
+              ? Promise.resolve({
+                  port: portCached.port,
+                  ledgerEvents: portCached.ledgerEvents,
+                })
+              : Promise.all([
+                  this.infoClient.portfolio({ user: cfg.address }),
+                  this.infoClient
+                    .userNonFundingLedgerUpdates({
+                      user: cfg.address,
+                      startTime: ledgerFetchStart,
+                    })
+                    .catch(() => []),
+                ]).then(([port, ledgerEvents]) => {
+                  this.portfolioHistoryCache.set(portKey, {
+                    timestamp: Date.now(),
+                    port: port as any[],
+                    ledgerEvents: ledgerEvents as any[],
+                  });
+                  return { port, ledgerEvents };
+                }),
+            this.fillsStore.syncLeaderFullFills(this.infoClient, cfg.address, {
+              maxWaitFreshMs: force ? 0 : 120_000,
+            }),
           ]);
-          const allTime = port.find(([k]) => k === 'allTime')?.[1];
-          const monthEntry = port.find(([k]) => k === 'month')?.[1];
+
+          const port = portAndLedger.port;
+          const ledgerEvents = portAndLedger.ledgerEvents;
+          const allTime = port.find(([k]: [string, any]) => k === 'allTime')?.[1];
+          const monthEntry = port.find(([k]: [string, any]) => k === 'month')?.[1];
           const merged = mergePortfolioAllTimeWithMonth(
             (allTime?.accountValueHistory ?? []) as [number, string | number][],
             (allTime?.pnlHistory ?? []) as [number, string | number][],
@@ -2496,8 +2739,9 @@ export class HyperliquidCopyEngine {
             isAll ? 0 : windowStartMs - 10 * 86400_000,
             endMs
           );
-          if (avHistory.length > 0) successCount += 1;
-          return computeLeader1yStats({
+          if (avHistory.length > 0 || syncedFills.fills.length > 0) successCount += 1;
+
+          const stats = computeLeader1yStats({
             address: cfg.address,
             name: cfg.name,
             avHistory,
@@ -2509,31 +2753,58 @@ export class HyperliquidCopyEngine {
             ledgerEvents: detailedLedgerEvents,
             floorEquityUsd: floorEquity,
           });
-        } catch (err) {
-          console.error(`Failed to fetch portfolio for ${cfg.name}:`, err);
-          return computeLeader1yStats({
-            address: cfg.address,
-            name: cfg.name,
-            avHistory: [],
-            pnlHistory: [],
+
+          const replay = replayLeaderFills(cfg.address, cfg.name, syncedFills.fills, {
+            allocatedUsd,
+            avHistory,
+            floorEquityUsd: floorEquity,
+            minOrderUsd: ENGINE_CONSTANTS.MIN_ORDER_USD,
+            cryptoTakerBps: 4.5,
+            xyzTakerBps: 7.0,
+            slippageBps: 2.0,
+            applyFeeAndSlippage: applyFriction,
             startMs: windowStartMs,
             endMs,
-            allTimeVolumeUsd: 0,
-            floorEquityUsd: floorEquity,
           });
+
+          return { stats, replay };
+        } catch (err) {
+          console.error(`Failed to fetch portfolio/fills for ${cfg.name}:`, err);
+          return {
+            stats: computeLeader1yStats({
+              address: cfg.address,
+              name: cfg.name,
+              avHistory: [],
+              pnlHistory: [],
+              startMs: windowStartMs,
+              endMs,
+              allTimeVolumeUsd: 0,
+              floorEquityUsd: floorEquity,
+            }),
+            replay: replayLeaderFills(cfg.address, cfg.name, [], {
+              allocatedUsd,
+              floorEquityUsd: floorEquity,
+              applyFeeAndSlippage: applyFriction,
+              startMs: windowStartMs,
+              endMs,
+            }),
+          };
         }
       })
     );
 
     if (successCount === 0) {
-      throw new Error('无法从 Hyperliquid 拉取所选大神的历史净值序列，请稍后重试');
+      throw new Error('无法从 Hyperliquid 拉取所选大神的历史交易与净值序列，请稍后重试');
     }
+
+    const leaders: Leader1yStats[] = leaderResults.map((x) => x.stats);
+    const tradeReplays: LeaderTradeReplayStats[] = leaderResults.map((x) => x.replay);
 
     const startTimestamps = leaders
       .map((l) => l.points[0]?.t)
       .filter((t): t is number => Number.isFinite(t) && t > 0);
     const earliestStartMs =
-      startTimestamps.length > 0 ? Math.min(...startTimestamps) : endMs - 365 * 86400_000;
+      startTimestamps.length > 0 ? Math.min(...startTimestamps) : endMs - rangeDays * 86400_000;
     const jointStartMs = isAll
       ? startTimestamps.length > 0
         ? Math.max(...startTimestamps)
@@ -2553,9 +2824,12 @@ export class HyperliquidCopyEngine {
       leaders,
       timeline,
       timelineBot,
+      tradeReplays,
+      replayInitialCapitalUsd: initialCapitalUsd,
+      replayApplyFriction: applyFriction,
     };
 
-    this.performance1yCache[range] = {
+    this.performance1yCache[cacheKey] = {
       timestamp: now,
       data: result,
     };

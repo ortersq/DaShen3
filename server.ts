@@ -141,9 +141,22 @@ async function main() {
 
   app.get('/api/leader_trades', requireAuth, async (req, res) => {
     try {
-      const days = Math.min(60, Math.max(1, Number(req.query.days ?? 30)));
+      const rawDays = Number(req.query.days ?? 30);
+      const days =
+        Number.isFinite(rawDays) && rawDays === 0
+          ? 0
+          : Math.min(730, Math.max(1, Number.isFinite(rawDays) ? rawDays : 30));
       const force = req.query.force === 'true' || req.query.force === '1';
-      const data = await engine.getLeaderDetailedTrades(days, force);
+      const data = await engine.getLeaderDetailedTrades(days, force, {
+        leader: typeof req.query.leader === 'string' ? req.query.leader : 'all',
+        market: typeof req.query.market === 'string' ? req.query.market : 'all',
+        action: typeof req.query.action === 'string' ? req.query.action : 'all',
+        execution: typeof req.query.execution === 'string' ? req.query.execution : 'all',
+        q: typeof req.query.q === 'string' ? req.query.q : '',
+        sort: typeof req.query.sort === 'string' ? req.query.sort : 'time_desc',
+        page: Number(req.query.page ?? 1) || 1,
+        pageSize: Number(req.query.pageSize ?? 50) || 50,
+      });
       res.json(data);
     } catch (e) {
       res.status(500).json({
@@ -153,11 +166,49 @@ async function main() {
     }
   });
 
+  app.get('/api/leader_trades/export', requireAuth, async (req, res) => {
+    try {
+      const rawDays = Number(req.query.days ?? 30);
+      const days =
+        Number.isFinite(rawDays) && rawDays === 0
+          ? 0
+          : Math.min(730, Math.max(1, Number.isFinite(rawDays) ? rawDays : 30));
+      const csvContent = await engine.exportLeaderDetailedTradesCsv(days, {
+        leader: typeof req.query.leader === 'string' ? req.query.leader : 'all',
+        market: typeof req.query.market === 'string' ? req.query.market : 'all',
+        action: typeof req.query.action === 'string' ? req.query.action : 'all',
+        execution: typeof req.query.execution === 'string' ? req.query.execution : 'all',
+        q: typeof req.query.q === 'string' ? req.query.q : '',
+        sort: typeof req.query.sort === 'string' ? req.query.sort : 'time_desc',
+      });
+      const ts = new Date().toISOString().slice(0, 10);
+      const tag = days === 0 ? 'all_history' : `${days}d`;
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="hyperliquid_leader_trades_${tag}_${ts}.csv"`
+      );
+      res.send(csvContent);
+    } catch (e) {
+      res.status(500).json({
+        ok: false,
+        error: e instanceof Error ? e.message : '导出全量明细 CSV 失败',
+      });
+    }
+  });
+
   app.get('/api/leader_performance_1y', requireAuth, async (req, res) => {
     try {
       const force = req.query.force === 'true' || req.query.force === '1';
-      const range = req.query.range === '1y' ? '1y' : 'all';
-      const data = await engine.getLeaderPerformance1y(force, range);
+      const rawRange = String(req.query.range ?? 'all');
+      const range: 'all' | '1y' | '90d' | '30d' =
+        rawRange === '1y' || rawRange === '90d' || rawRange === '30d' ? rawRange : 'all';
+      const capital = Math.max(50, Number(req.query.capital ?? 2000) || 2000);
+      const applyFriction = req.query.friction !== '0' && req.query.friction !== 'false';
+      const data = await engine.getLeaderPerformance1y(force, range, {
+        initialCapitalUsd: capital,
+        applyFriction,
+      });
       res.json(data);
     } catch (e) {
       res.status(500).json({

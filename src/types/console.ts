@@ -150,11 +150,24 @@ export interface LeaderTradesSummary {
   lastTradeTime: number | null;
 }
 
+export interface LeaderFillCoverage {
+  firstFillDate: string;
+  lastFillDate: string;
+  totalFills: number;
+  windowFills: number;
+}
+
 export interface DetailedTradesResponse {
   ok: boolean;
   days: number;
   cachedAt: number;
   cachedAtStr: string;
+  totalAvailableTrades?: number;
+  filteredTotalTrades?: number;
+  page?: number;
+  pageSize?: number;
+  totalPages?: number;
+  coverageByLeader?: Record<string, LeaderFillCoverage>;
   summaryAll: LeaderTradesSummary;
   summaries: Record<string, LeaderTradesSummary>;
   trades: DetailedTradeFill[];
@@ -165,10 +178,11 @@ import {
   type AlignedTimelineRow,
   type SimulatedPortfolioPoint,
 } from '../engine/performanceCurve';
+import type { LeaderTradeReplayStats } from '../engine/tradeReplay';
 
 export interface LeaderPerformance1yResponse {
   ok: boolean;
-  range?: 'all' | '1y';
+  range?: 'all' | '1y' | '90d' | '30d';
   cachedAt: number;
   cachedAtStr: string;
   startMs: number;
@@ -177,6 +191,10 @@ export interface LeaderPerformance1yResponse {
   leaders: Leader1yStats[];
   timeline: AlignedTimelineRow[];
   timelineBot?: AlignedTimelineRow[];
+  tradeReplays?: LeaderTradeReplayStats[];
+  replayInitialCapitalUsd?: number;
+  replayApplyFriction?: boolean;
   error?: string;
 }
+
 

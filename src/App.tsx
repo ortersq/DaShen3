@@ -152,7 +152,7 @@ export default function App() {
     { id: 'overview', label: '总览控制台' },
     { id: 'leaders', label: '大神实时仓位' },
     { id: 'curves', label: '大神全历史收益与合成曲线' },
-    { id: 'history', label: '大神30天操作日志' },
+    { id: 'history', label: '大神全历史操作日志' },
     { id: 'logs', label: '运行日志' },
   ];
 

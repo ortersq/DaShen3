@@ -13,16 +13,33 @@ import {
   formatUtc8Date,
   interpolateValueAt,
   type ClusteredChartCashflow,
-  type Leader1yPoint,
   type Leader1yStats,
   type LeaderCashflowEvent,
 } from '../engine/performanceCurve';
+import type { LeaderTradeReplayStats } from '../engine/tradeReplay';
 import { fmtSignedUsd, fmtUsd } from '../utils/format';
 
-export type LeaderViewMode = 'bot' | 'pnl' | 'raw';
+export type LeaderViewMode = 'replay' | 'bot' | 'pnl' | 'raw';
+
+interface UnifiedChartPoint {
+  t: number;
+  date: string;
+  val: number;
+  dd: number;
+  av: number;
+  pnl: number;
+  dpnl: number;
+  flow: number;
+  fillsCount?: number;
+  ordersCount?: number;
+  copyVolumeUsd?: number;
+  cumFeeAndSlipUsd?: number;
+  grossReturnPct?: number;
+}
 
 interface LeaderCurveDetailCardProps {
   leader: Leader1yStats;
+  replay?: LeaderTradeReplayStats;
   color: string;
   role: string;
   weightPct: number;
@@ -30,7 +47,7 @@ interface LeaderCurveDetailCardProps {
   globalMinT: number;
   globalMaxT: number;
   useOwnTimeDomain?: boolean;
-  rangeTag?: 'all' | '1y';
+  rangeTag?: 'all' | '1y' | '90d' | '30d';
 }
 
 function formatCompactPct(val: number): string {
@@ -78,6 +95,7 @@ function formatShortFlowTag(c: ClusteredChartCashflow): string {
 
 export function LeaderCurveDetailCard({
   leader,
+  replay,
   color,
   role,
   weightPct,
@@ -99,43 +117,73 @@ export function LeaderCurveDetailCard({
   const [cashflowFilter, setCashflowFilter] = useState<'all' | 'in' | 'out'>('all');
   const [showAllCashflows, setShowAllCashflows] = useState<boolean>(false);
 
-  const pts = leader.points;
   const ledgerEvents = leader.ledgerEvents ?? [];
   const monthlyStats = leader.monthlyStats ?? [];
+
+  const isReplayActive =
+    viewMode === 'replay' && Boolean(replay && replay.dailyPoints.length > 1);
+
+  const chartPts: UnifiedChartPoint[] = useMemo(() => {
+    if (isReplayActive && replay) {
+      return replay.dailyPoints.map((dp) => ({
+        t: dp.t,
+        date: dp.date,
+        val: dp.netCopyReturnPct,
+        dd: dp.netCopyDrawdownPct,
+        av: Math.max(0, replay.allocatedUsd + dp.cumNetCopyPnlUsd),
+        pnl: dp.cumNetCopyPnlUsd,
+        dpnl: dp.netCopyPnlUsd,
+        flow: 0,
+        fillsCount: dp.fillsCount,
+        ordersCount: dp.ordersCount,
+        copyVolumeUsd: dp.copyVolumeUsd,
+        cumFeeAndSlipUsd: dp.cumCopyFeeUsd + dp.cumCopySlippageUsd,
+        grossReturnPct: dp.grossReturnPct,
+      }));
+    }
+    return leader.points.map((p) => ({
+      t: p.t,
+      date: p.date,
+      val:
+        viewMode === 'pnl'
+          ? p.pnl
+          : viewMode === 'raw'
+            ? p.returnPct
+            : p.botReturnPct,
+      dd:
+        viewMode === 'pnl'
+          ? p.pnlDrawdownPct
+          : viewMode === 'raw'
+            ? p.drawdownPct
+            : p.botDrawdownPct,
+      av: p.av,
+      pnl: p.pnl,
+      dpnl: p.dpnl,
+      flow: p.flow,
+    }));
+  }, [isReplayActive, replay, leader.points, viewMode]);
 
   const canUseLog = viewMode !== 'pnl';
   const effectiveLog = canUseLog && useLogScale;
 
-  const getVal = useCallback(
-    (p: Leader1yPoint): number => {
-      if (viewMode === 'pnl') return p.pnl;
-      if (viewMode === 'raw') return p.returnPct;
-      return p.botReturnPct;
-    },
-    [viewMode]
-  );
+  const getVal = useCallback((p: UnifiedChartPoint): number => p.val, []);
+  const getDd = useCallback((p: UnifiedChartPoint): number => p.dd, []);
 
-  const getDd = useCallback(
-    (p: Leader1yPoint): number => {
-      if (viewMode === 'pnl') return p.pnlDrawdownPct;
-      if (viewMode === 'raw') return p.drawdownPct;
-      return p.botDrawdownPct;
-    },
-    [viewMode]
-  );
-
-  const headlineReturn =
-    viewMode === 'pnl'
+  const headlineReturn = isReplayActive && replay
+    ? formatCompactPct(replay.netCopyReturnPct)
+    : viewMode === 'pnl'
       ? fmtSignedUsd(leader.netPnl1yUsd)
       : formatCompactPct(viewMode === 'raw' ? leader.return1yPct : leader.botReturn1yPct);
 
-  const headlinePositive =
-    viewMode === 'pnl'
+  const headlinePositive = isReplayActive && replay
+    ? replay.netCopyReturnPct >= 0
+    : viewMode === 'pnl'
       ? leader.netPnl1yUsd >= 0
       : (viewMode === 'raw' ? leader.return1yPct : leader.botReturn1yPct) >= 0;
 
-  const headlineDd =
-    viewMode === 'pnl'
+  const headlineDd = isReplayActive && replay
+    ? `-${replay.netCopyMaxDrawdownPct.toFixed(1)}%`
+    : viewMode === 'pnl'
       ? `${leader.maxPnlDrawdownPct.toFixed(1)}%`
       : `-${(viewMode === 'raw' ? leader.maxDrawdownPct : leader.botMaxDrawdownPct).toFixed(1)}%`;
 
@@ -148,7 +196,7 @@ export function LeaderCurveDetailCard({
     const padB = 30;
     const innerW = width - padL - padR;
 
-    if (pts.length === 0) {
+    if (chartPts.length === 0) {
       return {
         width,
         mainH: 300,
@@ -161,7 +209,7 @@ export function LeaderCurveDetailCard({
         innerH: 248,
         tStart: globalMinT,
         tEnd: globalMaxT,
-        coords: [] as { x: number; y: number; pt: Leader1yPoint; val: number }[],
+        coords: [] as { x: number; y: number; pt: UnifiedChartPoint; val: number }[],
         linePath: '',
         areaPath: '',
         yTicks: [] as number[],
@@ -187,10 +235,10 @@ export function LeaderCurveDetailCard({
       };
     }
 
-    const tMin = useOwnTimeDomain ? pts[0].t : Math.min(globalMinT, pts[0].t);
+    const tMin = useOwnTimeDomain ? chartPts[0].t : Math.min(globalMinT, chartPts[0].t);
     const tMax = useOwnTimeDomain
-      ? pts[pts.length - 1].t
-      : Math.max(globalMaxT, pts[pts.length - 1].t);
+      ? chartPts[chartPts.length - 1].t
+      : Math.max(globalMaxT, chartPts[chartPts.length - 1].t);
     const tSpan = Math.max(1, tMax - tMin);
     const toX = (t: number) => padL + ((t - tMin) / tSpan) * innerW;
 
@@ -258,7 +306,7 @@ export function LeaderCurveDetailCard({
       return Math.log10(Math.max(0.05, 1 + v / 100));
     };
 
-    const vals = pts.map(getVal);
+    const vals = chartPts.map(getVal);
     const actualMin = Math.min(...vals);
     const rawMin = Math.min(0, actualMin);
     const defaultMax = viewMode === 'pnl' ? 1000 : 10;
@@ -292,7 +340,7 @@ export function LeaderCurveDetailCard({
     const showZeroLine =
       zeroY > padT + 4 && zeroY < padT + innerH - 4 && (viewMode === 'pnl' ? true : yLo < -1e-6);
 
-    const coords = pts.map((p) => {
+    const coords = chartPts.map((p) => {
       const val = getVal(p);
       return { x: toX(p.t), y: toY(val), pt: p, val };
     });
@@ -325,12 +373,12 @@ export function LeaderCurveDetailCard({
     }));
 
     // Drawdown sub-chart
-    const dds = pts.map(getDd);
+    const dds = chartPts.map(getDd);
     const ddMax = Math.max(5, ...dds);
     const ddTop = 10;
     const ddInnerH = ddH - 24;
     const toDdY = (ddPct: number) => ddTop + (Math.max(0, ddPct) / ddMax) * ddInnerH;
-    const ddCoords = pts.map((p) => ({ x: toX(p.t), y: toDdY(getDd(p)) }));
+    const ddCoords = chartPts.map((p) => ({ x: toX(p.t), y: toDdY(getDd(p)) }));
     const ddPath = ddCoords
       .map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`)
       .join(' ');
@@ -342,7 +390,7 @@ export function LeaderCurveDetailCard({
         : '';
 
     // Attach interpolated y-coordinates now that toY & padT are finalized
-    const valSeries = pts.map((p) => ({ t: p.t, val: getVal(p) }));
+    const valSeries = chartPts.map((p) => ({ t: p.t, val: getVal(p) }));
     const positionedClusters = preClusters.map((c) => {
       const interpVal = interpolateValueAt(valSeries, c.t);
       return {
@@ -370,7 +418,7 @@ export function LeaderCurveDetailCard({
               cx: toX(Math.max(tMin, Math.min(tMax, ev.t))),
               cy: toY(interpolateValueAt(valSeries, ev.t)),
             }))
-        : pts
+        : chartPts
             .filter((p, idx) => idx > 0 && Math.abs(p.flow) >= 2000)
             .map((p) => ({
               t: p.t,
@@ -408,7 +456,7 @@ export function LeaderCurveDetailCard({
       clusters: positionedClusters,
       minorDots,
     };
-  }, [pts, ledgerEvents, globalMinT, globalMaxT, useOwnTimeDomain, showCashflows, effectiveLog, getVal, getDd, viewMode]);
+  }, [chartPts, ledgerEvents, globalMinT, globalMaxT, useOwnTimeDomain, showCashflows, effectiveLog, getVal, getDd, viewMode]);
 
   const activePoint =
     hoverIdx !== null && geom.coords[hoverIdx]
@@ -442,8 +490,17 @@ export function LeaderCurveDetailCard({
       : null;
 
   const spanDays =
-    pts.length > 1 ? Math.max(1, Math.round((pts[pts.length - 1].t - pts[0].t) / 86400_000)) : 1;
-  const periodWord = rangeTag === 'all' ? '全周期' : '1年';
+    chartPts.length > 1
+      ? Math.max(1, Math.round((chartPts[chartPts.length - 1].t - chartPts[0].t) / 86400_000))
+      : 1;
+  const periodWord =
+    rangeTag === 'all'
+      ? '全周期'
+      : rangeTag === '30d'
+        ? '30天'
+        : rangeTag === '90d'
+          ? '90天'
+          : '1年';
 
   const filteredLedgerEvents = useMemo(() => {
     const base =
@@ -470,10 +527,10 @@ export function LeaderCurveDetailCard({
 
   // Date when max drawdown happened
   const maxDdPoint = useMemo(() => {
-    if (pts.length === 0) return null;
-    let best = pts[0];
+    if (chartPts.length === 0) return null;
+    let best = chartPts[0];
     let bestVal = getDd(best);
-    for (const p of pts) {
+    for (const p of chartPts) {
       const dd = getDd(p);
       if (dd > bestVal) {
         bestVal = dd;
@@ -481,7 +538,7 @@ export function LeaderCurveDetailCard({
       }
     }
     return best;
-  }, [pts, getDd]);
+  }, [chartPts, getDd]);
 
   const handleSelectLedgerEvent = (ev: LeaderCashflowEvent) => {
     if (pinnedEventId === ev.id) {
@@ -490,11 +547,11 @@ export function LeaderCurveDetailCard({
     }
     setPinnedEventId(ev.id);
     // Also snap curve crosshair to closest point in time
-    if (pts.length > 0) {
+    if (chartPts.length > 0) {
       let bestIdx = 0;
       let bestDiff = Infinity;
-      for (let i = 0; i < pts.length; i++) {
-        const diff = Math.abs(pts[i].t - ev.t);
+      for (let i = 0; i < chartPts.length; i++) {
+        const diff = Math.abs(chartPts[i].t - ev.t);
         if (diff < bestDiff) {
           bestDiff = diff;
           bestIdx = i;
@@ -527,12 +584,26 @@ export function LeaderCurveDetailCard({
             <span aria-hidden="true" className="text-slate-600">·</span>
             <span>当前跟仓配比 {weightPct.toFixed(0)}%</span>
             <span aria-hidden="true" className="text-slate-600">·</span>
-            <span>高精度采样 {pts.length} 点</span>
-            <span aria-hidden="true" className="text-slate-600">·</span>
-            <span>
-              {leader.startDate} ~ {leader.endDate}（共 {spanDays} 天
-              {rangeTag === 'all' ? ' · 自第一笔交易起' : ''}）
-            </span>
+            {isReplayActive && replay ? (
+              <>
+                <span className="text-emerald-300">
+                  逐笔回放 {replay.totalFills.toLocaleString()} 笔 ({replay.totalOrders.toLocaleString()} 单)
+                </span>
+                <span aria-hidden="true" className="text-slate-600">·</span>
+                <span>
+                  {replay.firstFillDate} ~ {replay.lastFillDate}（共 {spanDays} 天 · 活跃 {replay.activeDays} 天）
+                </span>
+              </>
+            ) : (
+              <>
+                <span>高精度采样 {chartPts.length} 点</span>
+                <span aria-hidden="true" className="text-slate-600">·</span>
+                <span>
+                  {leader.startDate} ~ {leader.endDate}（共 {spanDays} 天
+                  {rangeTag === 'all' ? ' · 自第一笔交易起' : ''}）
+                </span>
+              </>
+            )}
           </div>
         </div>
 
@@ -572,11 +643,13 @@ export function LeaderCurveDetailCard({
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 pb-4 border-b border-white/8">
         <div>
           <div className="text-xs text-slate-400">
-            {viewMode === 'pnl'
-              ? `${periodWord}累计交易净利`
-              : viewMode === 'raw'
-                ? `${periodWord}账户裸 TWR`
-                : `${periodWord}跟单映射收益`}
+            {isReplayActive
+              ? `${periodWord}逐笔跟单净收益`
+              : viewMode === 'pnl'
+                ? `${periodWord}累计交易净利`
+                : viewMode === 'raw'
+                  ? `${periodWord}账户裸 TWR`
+                  : `${periodWord}跟单映射收益`}
           </div>
           <div
             className={`text-xl font-bold font-mono tabular-nums mt-1 ${
@@ -586,9 +659,11 @@ export function LeaderCurveDetailCard({
             {headlineReturn}
           </div>
           <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
-            {viewMode === 'bot'
-              ? `裸TWR ${formatCompactPct(leader.return1yPct)}`
-              : `跟单映射 ${formatCompactPct(leader.botReturn1yPct)}`}
+            {isReplayActive && replay
+              ? `毛收益 ${formatCompactPct(replay.grossReturnPct)} · 裸TWR ${formatCompactPct(leader.return1yPct)}`
+              : viewMode === 'bot'
+                ? `裸TWR ${formatCompactPct(leader.return1yPct)}`
+                : `跟单映射 ${formatCompactPct(leader.botReturn1yPct)}`}
           </div>
         </div>
 
@@ -598,8 +673,9 @@ export function LeaderCurveDetailCard({
             {headlineDd}
           </div>
           <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
-            盈亏峰谷 {formatCompactUsdSigned(-leader.maxPnlDrawdownUsd)}
-            {maxDdPoint ? ` (${maxDdPoint.date.slice(5)})` : ''}
+            {isReplayActive && replay
+              ? `零磨损毛回撤 -${replay.grossMaxDrawdownPct.toFixed(1)}%${maxDdPoint ? ` (${maxDdPoint.date.slice(5)})` : ''}`
+              : `盈亏峰谷 ${formatCompactUsdSigned(-leader.maxPnlDrawdownUsd)}${maxDdPoint ? ` (${maxDdPoint.date.slice(5)})` : ''}`}
           </div>
         </div>
 
@@ -609,24 +685,31 @@ export function LeaderCurveDetailCard({
             {formatAxisValue(leader.endEquityUsd, 'usd')}
           </div>
           <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
-            期初 {formatAxisValue(leader.startEquityUsd, 'usd')} · 底线{' '}
-            {formatAxisValue(leader.floorEquityUsd, 'usd')}
+            {isReplayActive && replay
+              ? `配资 $${Math.round(replay.allocatedUsd).toLocaleString()} → $${Math.round(replay.allocatedUsd + replay.netCopyPnlUsd).toLocaleString()}`
+              : `期初 ${formatAxisValue(leader.startEquityUsd, 'usd')} · 底线 ${formatAxisValue(leader.floorEquityUsd, 'usd')}`}
           </div>
         </div>
 
         <div>
-          <div className="text-xs text-slate-400">{periodWord}实盘净盈亏 / 胜率</div>
+          <div className="text-xs text-slate-400">
+            {isReplayActive ? `${periodWord}跟单净盈亏` : `${periodWord}实盘净盈亏 / 胜率`}
+          </div>
           <div
             className={`text-xl font-bold font-mono tabular-nums mt-1 ${
-              leader.netPnl1yUsd >= 0 ? 'text-emerald-400' : 'text-red-400'
+              (isReplayActive && replay ? replay.netCopyPnlUsd : leader.netPnl1yUsd) >= 0
+                ? 'text-emerald-400'
+                : 'text-red-400'
             }`}
           >
-            {formatCompactUsdSigned(leader.netPnl1yUsd)}
+            {isReplayActive && replay
+              ? formatCompactUsdSigned(replay.netCopyPnlUsd)
+              : formatCompactUsdSigned(leader.netPnl1yUsd)}
           </div>
           <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
-            胜率 {viewMode === 'raw' ? leader.winRatePct : leader.botWinRatePct}% (
-            {viewMode === 'raw' ? leader.positivePeriods : leader.botPositivePeriods}/
-            {leader.totalPeriods} 期)
+            {isReplayActive && replay
+              ? `毛缩放 ${formatCompactUsdSigned(replay.grossScaledPnlUsd)} · 磨损 -$${(replay.copyFeesUsd + replay.copySlippageUsd).toFixed(1)}`
+              : `胜率 ${viewMode === 'raw' ? leader.winRatePct : leader.botWinRatePct}% (${viewMode === 'raw' ? leader.positivePeriods : leader.botPositivePeriods}/${leader.totalPeriods} 期)`}
           </div>
         </div>
 
@@ -657,6 +740,78 @@ export function LeaderCurveDetailCard({
         </div>
       </div>
 
+      {/* 5-Item Fill-by-Fill Copy-Trading Replay Audit Strip */}
+      {replay && replay.totalFills > 0 && (
+        <div
+          className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 px-3.5 py-3 rounded-lg bg-[#090d14] border border-white/8 text-xs font-mono tabular-nums"
+          data-testid={`leader-replay-audit-${leader.address.slice(0, 6)}`}
+        >
+          <div>
+            <div className="text-[11px] font-sans text-slate-400">逐笔明细重放</div>
+            <div className="text-sm font-semibold text-white mt-0.5">
+              {replay.totalFills.toLocaleString()} 笔 / {replay.totalOrders.toLocaleString()} 单
+            </div>
+            <div className="text-[11px] text-slate-400 mt-0.5">
+              大神成交 {formatAxisValue(replay.leaderTotalVolumeUsd, 'usd')}
+            </div>
+          </div>
+
+          <div>
+            <div className="text-[11px] font-sans text-slate-400">开平 Taker 占比</div>
+            <div className="text-sm font-semibold text-blue-300 mt-0.5">
+              总 {replay.takerVolumePct}%
+            </div>
+            <div className="text-[11px] text-slate-400 mt-0.5">
+              开 {replay.openTakerVolumePct}% / 平 {replay.closeTakerVolumePct}%
+            </div>
+          </div>
+
+          <div>
+            <div className="text-[11px] font-sans text-slate-400">$10.5 门槛直通率</div>
+            <div
+              className={`text-sm font-semibold mt-0.5 ${
+                replay.passRateVolumePct >= 90
+                  ? 'text-emerald-300'
+                  : replay.passRateVolumePct >= 75
+                    ? 'text-amber-300'
+                    : 'text-red-300'
+              }`}
+            >
+              按单 {replay.passRateOrderPct}%
+            </div>
+            <div className="text-[11px] text-slate-400 mt-0.5">
+              按额 {replay.passRateVolumePct}% · 漏 {replay.skippedSmallOrders} 单
+            </div>
+          </div>
+
+          <div>
+            <div className="text-[11px] font-sans text-slate-400">模拟跟单磨损</div>
+            <div className="text-sm font-semibold text-amber-300 mt-0.5">
+              -{fmtUsd(replay.copyFeesUsd + replay.copySlippageUsd, 1)}
+            </div>
+            <div className="text-[11px] text-slate-400 mt-0.5">
+              费 {fmtUsd(replay.copyFeesUsd, 1)} + 滑 {fmtUsd(replay.copySlippageUsd, 1)}
+            </div>
+          </div>
+
+          <div>
+            <div className="text-[11px] font-sans text-slate-400">
+              配资 {fmtUsd(replay.allocatedUsd, 0)} 实盘回放
+            </div>
+            <div
+              className={`text-sm font-semibold mt-0.5 ${
+                replay.netCopyPnlUsd >= 0 ? 'text-emerald-300' : 'text-red-300'
+              }`}
+            >
+              {formatCompactUsdSigned(replay.netCopyPnlUsd)} ({formatCompactPct(replay.netCopyReturnPct)})
+            </div>
+            <div className="text-[11px] text-slate-400 mt-0.5">
+              零磨损毛利 {formatCompactUsdSigned(replay.grossScaledPnlUsd)}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Live Hover & Pinned Cashflow Inspector Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-[#090d14] border border-white/8 text-xs font-mono tabular-nums">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -665,7 +820,7 @@ export function LeaderCurveDetailCard({
           </span>
           <span aria-hidden="true" className="text-slate-600">·</span>
           <span>
-            {viewMode === 'pnl' ? '累计盈亏 ' : '曲线收益 '}
+            {isReplayActive ? '回放净收益 ' : viewMode === 'pnl' ? '累计盈亏 ' : '曲线收益 '}
             <strong
               className={
                 activePoint && activePoint.val >= 0 ? 'text-emerald-400' : 'text-red-400'
@@ -680,7 +835,7 @@ export function LeaderCurveDetailCard({
           </span>
           <span aria-hidden="true" className="text-slate-600">·</span>
           <span>
-            当时净值{' '}
+            {isReplayActive ? '模拟净值 ' : '当时净值 '}
             <strong className="text-slate-200">
               {activePoint ? fmtUsd(activePoint.pt.av, 0) : '--'}
             </strong>
@@ -694,7 +849,7 @@ export function LeaderCurveDetailCard({
           </span>
           <span aria-hidden="true" className="text-slate-600">·</span>
           <span>
-            本区间盈亏{' '}
+            {isReplayActive ? '当日净盈亏 ' : '本区间盈亏 '}
             <strong
               className={
                 activePoint && activePoint.pt.dpnl >= 0 ? 'text-emerald-300' : 'text-red-300'
@@ -703,7 +858,17 @@ export function LeaderCurveDetailCard({
               {activePoint ? formatCompactUsdSigned(activePoint.pt.dpnl) : '--'}
             </strong>
           </span>
-          {activePoint && Math.abs(activePoint.pt.flow) >= 500 && (
+          {isReplayActive && activePoint && (
+            <>
+              <span aria-hidden="true" className="text-slate-600">·</span>
+              <span className="text-slate-300">
+                当日成交 {activePoint.pt.fillsCount ?? 0} 笔 · 跟单额{' '}
+                {fmtUsd(activePoint.pt.copyVolumeUsd ?? 0, 0)} · 累计扣费+滑点{' '}
+                {fmtUsd(activePoint.pt.cumFeeAndSlipUsd ?? 0, 1)}
+              </span>
+            </>
+          )}
+          {!isReplayActive && activePoint && Math.abs(activePoint.pt.flow) >= 500 && (
             <>
               <span aria-hidden="true" className="text-slate-600">·</span>
               <span className="text-amber-300">
@@ -761,7 +926,7 @@ export function LeaderCurveDetailCard({
           viewBox={`0 0 ${geom.width} ${geom.mainH}`}
           className="w-full h-auto overflow-hidden"
           role="img"
-          aria-label={`${leader.name} ${rangeTag === 'all' ? '全历史' : '一年'}高精收益与充提标记图`}
+          aria-label={`${leader.name} ${periodWord}高精收益与充提标记图`}
           onMouseLeave={() => {
             setHoverIdx(null);
             setHoveredClusterId(null);
@@ -1254,7 +1419,14 @@ export function LeaderCurveDetailCard({
 
         {filteredLedgerEvents.length === 0 ? (
           <div className="text-xs text-slate-500 py-2">
-            {rangeTag === 'all' ? '该大神全历史' : '过去 1 年'}该筛选条件下无满足金额门槛（≥ $10）的链上充提或划转记录。
+            {rangeTag === 'all'
+              ? '该大神全历史'
+              : rangeTag === '30d'
+                ? '过去 30 天'
+                : rangeTag === '90d'
+                  ? '过去 90 天'
+                  : '过去 1 年'}
+            该筛选条件下无满足金额门槛（≥ $10）的链上充提或划转记录。
           </div>
         ) : (
           <div className="space-y-2">

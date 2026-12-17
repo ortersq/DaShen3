@@ -62,8 +62,19 @@ export function LeaderHistoryView({
     setError(null);
 
     try {
-      const url = `/api/leader_trades?days=${days}${force ? '&force=true' : ''}`;
-      const res = await fetch(url, {
+      const params = new URLSearchParams({
+        days: String(days),
+        leader: selectedLeader,
+        market: marketFilter,
+        action: actionFilter,
+        execution: executionFilter,
+        q: searchQuery.trim(),
+        sort: sortBy,
+        page: String(currentPage),
+        pageSize: String(pageSize),
+      });
+      if (force) params.set('force', 'true');
+      const res = await fetch(`/api/leader_trades?${params.toString()}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) {
@@ -81,8 +92,26 @@ export function LeaderHistoryView({
   }
 
   useEffect(() => {
-    void fetchTrades(false);
-  }, [token, days, leadersKey]);
+    const timer = setTimeout(
+      () => {
+        void fetchTrades(false);
+      },
+      searchQuery.trim() ? 180 : 0
+    );
+    return () => clearTimeout(timer);
+  }, [
+    token,
+    days,
+    leadersKey,
+    selectedLeader,
+    marketFilter,
+    actionFilter,
+    executionFilter,
+    searchQuery,
+    sortBy,
+    currentPage,
+    pageSize,
+  ]);
 
   // Leaders available (always include all configured leaders from summaries)
   const leadersList = useMemo(() => {
@@ -91,11 +120,6 @@ export function LeaderHistoryView({
     for (const summary of Object.values(data.summaries ?? {})) {
       if (summary?.leaderAddress) {
         set.set(summary.leaderAddress, summary.leaderName);
-      }
-    }
-    for (const t of data.trades) {
-      if (!set.has(t.leaderAddress)) {
-        set.set(t.leaderAddress, t.leaderName);
       }
     }
     return Array.from(set.entries()).map(([address, name]) => ({ address, name }));
@@ -119,87 +143,39 @@ export function LeaderHistoryView({
     return data.summaries[selectedLeader] ?? null;
   }, [data, selectedLeader]);
 
-  // Filtered & Sorted Trades
-  const filteredTrades = useMemo(() => {
-    if (!data?.trades) return [];
-
-    let list = data.trades;
-
-    // Leader filter
+  const activeCoverage = useMemo(() => {
+    if (!data?.coverageByLeader) return null;
     if (selectedLeader !== 'all') {
-      list = list.filter((t) => t.leaderAddress === selectedLeader);
+      return data.coverageByLeader[selectedLeader] ?? null;
     }
+    const vals = Object.values(data.coverageByLeader);
+    if (vals.length === 0) return null;
+    const validFirst = vals.map((v) => v.firstFillDate).filter((d) => d && d !== '--').sort();
+    const validLast = vals.map((v) => v.lastFillDate).filter((d) => d && d !== '--').sort();
+    return {
+      firstFillDate: validFirst[0] ?? '--',
+      lastFillDate: validLast[validLast.length - 1] ?? '--',
+      totalFills: vals.reduce((a, b) => a + b.totalFills, 0),
+      windowFills: vals.reduce((a, b) => a + b.windowFills, 0),
+    };
+  }, [data, selectedLeader]);
 
-    // Market filter
-    if (marketFilter === 'main') {
-      list = list.filter((t) => !t.isXyz);
-    } else if (marketFilter === 'xyz') {
-      list = list.filter((t) => t.isXyz);
-    }
-
-    // Action filter
-    if (actionFilter === 'open_long') {
-      list = list.filter((t) => t.action === '开多');
-    } else if (actionFilter === 'close_long') {
-      list = list.filter((t) => t.action === '平多');
-    } else if (actionFilter === 'open_short') {
-      list = list.filter((t) => t.action === '开空');
-    } else if (actionFilter === 'close_short') {
-      list = list.filter((t) => t.action === '平空');
-    } else if (actionFilter === 'has_pnl') {
-      list = list.filter((t) => t.hasPnl);
-    } else if (actionFilter === 'profit') {
-      list = list.filter((t) => t.closedPnl > 0.0001);
-    } else if (actionFilter === 'loss') {
-      list = list.filter((t) => t.closedPnl < -0.0001);
-    }
-
-    // Execution filter
-    if (executionFilter === 'taker') {
-      list = list.filter((t) => t.crossed);
-    } else if (executionFilter === 'maker') {
-      list = list.filter((t) => !t.crossed);
-    }
-
-    // Search query
-    const q = searchQuery.trim().toLowerCase();
-    if (q) {
-      list = list.filter(
-        (t) =>
-          t.coin.toLowerCase().includes(q) ||
-          String(t.oid).includes(q) ||
-          String(t.tid).includes(q) ||
-          t.hash.toLowerCase().includes(q) ||
-          t.action.includes(q) ||
-          t.leaderName.toLowerCase().includes(q)
+  const effectiveSpanDays = useMemo(() => {
+    if (days > 0) return days;
+    if (activeSummary?.firstTradeTime && activeSummary?.lastTradeTime) {
+      return Math.max(
+        1,
+        Math.round((activeSummary.lastTradeTime - activeSummary.firstTradeTime) / 86400_000)
       );
     }
+    return 1;
+  }, [days, activeSummary]);
 
-    // Sorting
-    const sorted = [...list];
-    if (sortBy === 'time_desc') {
-      sorted.sort((a, b) => b.time - a.time);
-    } else if (sortBy === 'time_asc') {
-      sorted.sort((a, b) => a.time - b.time);
-    } else if (sortBy === 'notional_desc') {
-      sorted.sort((a, b) => b.notional - a.notional);
-    } else if (sortBy === 'pnl_desc') {
-      sorted.sort((a, b) => b.closedPnl - a.closedPnl);
-    } else if (sortBy === 'pnl_asc') {
-      sorted.sort((a, b) => a.closedPnl - b.closedPnl);
-    }
-
-    return sorted;
-  }, [data, selectedLeader, marketFilter, actionFilter, executionFilter, searchQuery, sortBy]);
-
-  // Pagination
-  const totalItems = filteredTrades.length;
-  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
-  const currentPageSafe = Math.min(currentPage, totalPages);
-  const pagedTrades = useMemo(() => {
-    const start = (currentPageSafe - 1) * pageSize;
-    return filteredTrades.slice(start, start + pageSize);
-  }, [filteredTrades, currentPageSafe, pageSize]);
+  // Server-paginated trades & counts
+  const pagedTrades = data?.trades ?? [];
+  const totalItems = data?.filteredTotalTrades ?? data?.summaryAll.totalTrades ?? pagedTrades.length;
+  const totalPages = data?.totalPages ?? Math.max(1, Math.ceil(totalItems / pageSize));
+  const currentPageSafe = Math.min(data?.page ?? currentPage, totalPages);
 
   // Copy helper
   async function copyText(text: string, id: string) {
@@ -212,75 +188,45 @@ export function LeaderHistoryView({
     }
   }
 
-  // Export CSV
-  function handleExportCsv() {
-    if (!filteredTrades.length) return;
-    const headers = [
-      '时间(UTC+8)',
-      '大神名称',
-      '大神地址',
-      '市场分类',
-      '交易币种',
-      '操作动作',
-      '买卖方向',
-      '成交均价(USD)',
-      '成交数量',
-      '名义成交价值(USD)',
-      '初始仓位',
-      '成交后仓位',
-      '已实现盈亏(USD)',
-      '手续费(USD)',
-      '手续费币种',
-      '费率(bps)',
-      '撮合类型(Taker/Maker)',
-      '订单ID(oid)',
-      '成交ID(tid)',
-      '区块交易哈希(hash)',
-      '区块浏览器链接',
-    ];
-
-    const rows = filteredTrades.map((t) => [
-      `"${t.timeStr}"`,
-      `"${t.leaderName}"`,
-      `"${t.leaderAddress}"`,
-      `"${t.isXyz ? 'XYZ美股合约' : '主合约'}"`,
-      `"${t.coin}"`,
-      `"${t.action}"`,
-      `"${t.sideLabel}"`,
-      t.px,
-      t.sz,
-      t.notional,
-      t.startPosition,
-      t.endPosition,
-      t.closedPnl,
-      t.fee,
-      `"${t.feeToken}"`,
-      t.feeRateBps,
-      `"${t.crossed ? 'Taker(市价)' : 'Maker(挂单)'}"`,
-      `"${t.oid}"`,
-      `"${t.tid}"`,
-      `"${t.hash}"`,
-      `"${t.explorerUrl}"`,
-    ]);
-
-    const csvContent = '\uFEFF' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    const ts = new Date().toISOString().slice(0, 10);
-    a.href = url;
-    a.download = `hyperliquid_leader_trades_${days}d_${ts}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+  // Export CSV (downloads full matching history from server)
+  async function handleExportCsv() {
+    if (!token || totalItems === 0) return;
+    try {
+      const params = new URLSearchParams({
+        days: String(days),
+        leader: selectedLeader,
+        market: marketFilter,
+        action: actionFilter,
+        execution: executionFilter,
+        q: searchQuery.trim(),
+        sort: sortBy,
+      });
+      const res = await fetch(`/api/leader_trades/export?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) throw new Error('导出失败');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const ts = new Date().toISOString().slice(0, 10);
+      const tag = days === 0 ? 'all_history' : `${days}d`;
+      a.href = url;
+      a.download = `hyperliquid_leader_trades_${tag}_${ts}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      setError('导出全量明细 CSV 失败，请重试');
+    }
   }
 
   // Copy quick summary report
   async function handleCopySummary() {
     if (!activeSummary) return;
+    const rangeLabel = days === 0 ? '全部历史' : `最近 ${days} 天`;
     const text = [
-      `【Hyperliquid 大神最近 ${days} 天操作分析】`,
+      `【Hyperliquid 大神${rangeLabel}操作分析】`,
       `分析对象: ${activeSummary.leaderName}`,
       `总操作笔数: ${activeSummary.totalTrades.toLocaleString()} 笔`,
       `累计名义成交量: ${fmtUsd(activeSummary.totalVolume)}`,
@@ -315,19 +261,19 @@ export function LeaderHistoryView({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-lg font-bold tracking-tight text-white">
-                大神最近 30 天详细操作日志
+                {days === 0 ? '大神全历史每一笔详细操作日志' : `大神最近 ${days} 天详细操作日志`}
               </h2>
               <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-blue-500/10 text-blue-400 border border-blue-500/20">
-                链上真实成交 · 深度穿透
+                全量分页拉取 · 零截断
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-1 leading-relaxed">
-              直连 Hyperliquid L1 主网提取当前配置大神（
+              直连 Hyperliquid <code className="font-mono">userFillsByTime</code> 自动 2,000 笔/页翻页并增量缓存，提取当前配置大神（
               {(leaders && leaders.length > 0
                 ? leaders.map((l) => `${l.name} ${((l.triWeight ?? l.weight) * 100).toFixed(0)}%`)
                 : leadersList.map((l) => l.name)
               ).join('、') || '全部大神'}
-              ）的全部真实成交账单。包含每一笔开仓、平仓、成交均价、名义价值、平仓盈亏、手续费、Taker/Maker撮合角色与区块哈希。
+              ）的每一笔开平仓、成交均价、名义价值、平仓盈亏、手续费、Taker/Maker与区块哈希。
             </p>
           </div>
 
@@ -343,11 +289,13 @@ export function LeaderHistoryView({
               </button>
             )}
             {/* Range Selector */}
-            <div className="flex items-center gap-1 bg-[#090d14] p-1 rounded-lg border border-white/10 text-xs">
+            <div className="flex flex-wrap items-center gap-1 bg-[#090d14] p-1 rounded-lg border border-white/10 text-xs">
               {[
                 { label: '近7天', val: 7 },
-                { label: '近14天', val: 14 },
                 { label: '近30天', val: 30 },
+                { label: '近90天', val: 90 },
+                { label: '近1年', val: 365 },
+                { label: '全部历史', val: 0 },
               ].map((item) => (
                 <button
                   key={item.val}
@@ -375,18 +323,18 @@ export function LeaderHistoryView({
               className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-              {refreshing ? '正在拉取...' : '刷新最新'}
+              {refreshing ? '正在同步分页...' : '同步最新成交'}
             </button>
 
             {/* Export CSV */}
             <button
               type="button"
-              onClick={handleExportCsv}
-              disabled={filteredTrades.length === 0}
+              onClick={() => void handleExportCsv()}
+              disabled={totalItems === 0}
               className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-50"
             >
               <Download className="w-3.5 h-3.5" />
-              导出明细 CSV
+              导出全部筛选 CSV
             </button>
 
             {/* Copy Summary */}
@@ -404,11 +352,26 @@ export function LeaderHistoryView({
 
         {data?.cachedAtStr && (
           <div className="flex flex-wrap items-center gap-3 mt-3 pt-3 border-t border-white/8 text-xs text-slate-400">
-            <span>数据源: Hyperliquid L1 Info API</span>
+            <span>数据源: Hyperliquid 全历史分页归档 (本地增量缓存)</span>
             <span aria-hidden="true">·</span>
             <span>最新同步时间: <span className="font-mono text-slate-200">{data.cachedAtStr}</span></span>
             <span aria-hidden="true">·</span>
-            <span>本次加载总成交: <span className="font-mono text-emerald-400 font-semibold">{data.trades.length.toLocaleString()}</span> 笔</span>
+            <span>
+              当前时间窗命中:{' '}
+              <span className="font-mono text-emerald-400 font-semibold">
+                {(data.totalAvailableTrades ?? data.summaryAll.totalTrades).toLocaleString()}
+              </span>{' '}
+              笔
+            </span>
+            {activeCoverage && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono">
+                  链上明细跨度 {activeCoverage.firstFillDate} ~ {activeCoverage.lastFillDate}（全历史库存{' '}
+                  {activeCoverage.totalFills.toLocaleString()} 笔）
+                </span>
+              </>
+            )}
           </div>
         )}
       </section>
@@ -481,7 +444,7 @@ export function LeaderHistoryView({
               <span className="text-xs font-normal text-slate-400">笔</span>
             </div>
             <div className="text-xs text-slate-400 mt-2 font-mono">
-              日均 {(activeSummary.totalTrades / days).toFixed(1)} 笔 / 天
+              日均 {(activeSummary.totalTrades / effectiveSpanDays).toFixed(1)} 笔 / 天（共 {effectiveSpanDays} 天）
             </div>
           </div>
 
@@ -631,7 +594,7 @@ export function LeaderHistoryView({
         {/* Filter Stats Ribbon */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/8 text-xs text-slate-400">
           <div>
-            筛选结果: 共 <span className="text-white font-semibold font-mono">{filteredTrades.length.toLocaleString()}</span> 笔明细
+            筛选结果: 共 <span className="text-white font-semibold font-mono">{totalItems.toLocaleString()}</span> 笔明细
             {searchQuery && ` (匹配关键词 "${searchQuery}")`}
           </div>
           <div className="flex items-center gap-2">
@@ -665,7 +628,7 @@ export function LeaderHistoryView({
               <div key={i} className="h-12 bg-white/5 rounded-lg animate-pulse" />
             ))}
           </div>
-        ) : filteredTrades.length === 0 ? (
+        ) : pagedTrades.length === 0 ? (
           <div className="p-16 text-center text-slate-400 space-y-2">
             <p className="text-sm">未找到符合当前筛选条件的成交记录</p>
             <p className="text-xs text-slate-500">可尝试重置过滤条件或切换大神查看</p>
