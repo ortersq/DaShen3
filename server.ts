@@ -12,7 +12,6 @@ import {
   verifyPassword,
 } from './src/server/auth';
 import { HyperliquidCopyEngine } from './src/server/botEngine';
-import { AlphaStudioService } from './src/server/studioService';
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -24,7 +23,6 @@ async function main() {
   app.use(express.json({ limit: '256kb' }));
 
   const engine = new HyperliquidCopyEngine();
-  const studio = new AlphaStudioService();
   await engine.start();
 
   // Auth routes
@@ -180,83 +178,6 @@ async function main() {
         error: e instanceof Error ? e.message : '更新跟单大神配置失败',
       });
     }
-  });
-
-  // Alpha Studio workbench routes (integrated on same port)
-  app.get('/api/studio/state', requireAuth, (_req, res) => {
-    res.json(studio.getLightState());
-  });
-
-  app.post('/api/studio/step1_scan', requireAuth, (req, res) => {
-    const cap = Math.max(50, Number(req.body?.capital ?? 2000) || 2000);
-    const allowXyz = req.body?.allow_xyz !== false;
-    const trackTopN = Math.min(200, Math.max(5, Number(req.body?.track_top_n ?? 40) || 40));
-    studio.startStep1Scan(trackTopN, cap, allowXyz);
-    res.json({ ok: true, state: studio.getLightState() });
-  });
-
-  app.post('/api/studio/step1_preset', requireAuth, (req, res) => {
-    const cap = Math.max(50, Number(req.body?.capital ?? 2000) || 2000);
-    const allowXyz = req.body?.allow_xyz !== false;
-    studio.loadPresetStep1(cap, allowXyz);
-    res.json({ ok: true, state: studio.getLightState() });
-  });
-
-  app.post('/api/studio/step2_analyze', requireAuth, (req, res) => {
-    const cap = Math.max(50, Number(req.body?.capital ?? 2000) || 2000);
-    const allowXyz = req.body?.allow_xyz !== false;
-    studio.startStep2Analyze(cap, allowXyz);
-    res.json({ ok: true, state: studio.getLightState() });
-  });
-
-  app.post('/api/studio/add_custom', requireAuth, async (req, res) => {
-    try {
-      const addr = String(req.body?.address ?? '').trim();
-      const cap = Math.max(50, Number(req.body?.capital ?? 2000) || 2000);
-      const allowXyz = req.body?.allow_xyz !== false;
-      const result = await studio.addCustomLeader(addr, cap, allowXyz);
-      if (!result.ok) {
-        res.status(400).json({ ok: false, error: result.error || '添加失败' });
-        return;
-      }
-      res.json({ ok: true, state: studio.getLightState() });
-    } catch (e) {
-      res.status(500).json({
-        ok: false,
-        error: e instanceof Error ? e.message : '追加分析失败',
-      });
-    }
-  });
-
-  app.post('/api/studio/step3_optimize', requireAuth, (req, res) => {
-    const selected = Array.isArray(req.body?.selected)
-      ? req.body.selected.map((x: unknown) => String(x))
-      : [];
-    const cap = Math.max(50, Number(req.body?.capital ?? 2000) || 2000);
-    const allowXyz = req.body?.allow_xyz !== false;
-    studio.runStep3Optimize(selected, cap, allowXyz);
-    res.json({ ok: true, state: studio.getLightState() });
-  });
-
-  app.post('/api/studio/select_portfolio', requireAuth, (req, res) => {
-    const idx = Number(req.body?.idx ?? 0) || 0;
-    studio.selectPortfolio(idx);
-    res.json({ ok: true, state: studio.getLightState() });
-  });
-
-  app.post('/api/studio/reset', requireAuth, (_req, res) => {
-    studio.reset();
-    res.json({ ok: true, state: studio.getLightState() });
-  });
-
-  app.get('/api/studio/csv/:address', requireAuth, (req, res) => {
-    const addr = String(req.params.address ?? '');
-    const csvPath = studio.getCsvPathIfExists(addr);
-    if (!csvPath) {
-      res.status(404).json({ ok: false, error: '未找到该地址的 30 天成交记录文件，请先在第 2 步完成分析' });
-      return;
-    }
-    res.download(csvPath, path.basename(csvPath));
   });
 
   // Download standalone Python v6.3 script if user wants it

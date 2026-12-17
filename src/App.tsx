@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { AuthGate } from './components/AuthGate';
-import { AlphaStudioView } from './components/AlphaStudioView';
 import { LeaderHistoryView } from './components/LeaderHistoryView';
 import { LeadersConfigModal } from './components/LeadersConfigModal';
 import { LeadersDetailView } from './components/LeadersDetailView';
@@ -11,14 +10,13 @@ import { PerformanceCurvesView } from './components/PerformanceCurvesView';
 import { WalletConfigModal } from './components/WalletConfigModal';
 import type { AuthStatus, ConsoleStatus } from './types/console';
 
-type ActiveTab = 'overview' | 'leaders' | 'curves' | 'history' | 'studio' | 'logs';
+type ActiveTab = 'overview' | 'leaders' | 'curves' | 'history' | 'logs';
 
 export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [token, setToken] = useState<string>('');
   const [status, setStatus] = useState<ConsoleStatus | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
-  const [studioStep, setStudioStep] = useState<1 | 2 | 3 | 4>(1);
   const [walletModalOpen, setWalletModalOpen] = useState(false);
   const [leadersModalOpen, setLeadersModalOpen] = useState(false);
   const [confirmCloseOpen, setConfirmCloseOpen] = useState(false);
@@ -153,9 +151,8 @@ export default function App() {
   const navItems: { id: ActiveTab; label: string }[] = [
     { id: 'overview', label: '总览控制台' },
     { id: 'leaders', label: '大神实时仓位' },
-    { id: 'curves', label: '收益与合成曲线' },
-    { id: 'history', label: '30天操作日志' },
-    { id: 'studio', label: '选神寻优工作台' },
+    { id: 'curves', label: '大神全历史收益与合成曲线' },
+    { id: 'history', label: '大神30天操作日志' },
     { id: 'logs', label: '运行日志' },
   ];
 
@@ -169,19 +166,19 @@ export default function App() {
     <div className="min-h-screen bg-[#090d14] text-slate-100 flex flex-col">
       {/* 3-Zone Top Bar */}
       <header className="border-b border-white/10 bg-[#0c111b]">
-        <div className="max-w-[1320px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3 md:gap-6">
+        <div className="max-w-[1320px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3 md:gap-8">
           <a
             href="#overview"
             onClick={(e) => {
               e.preventDefault();
               setActiveTab('overview');
             }}
-            className="text-sm sm:text-base lg:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
+            className="text-sm sm:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0"
           >
             Hyperliquid 自适应跟单台
           </a>
 
-          <nav aria-label="主导航" className="hidden md:flex items-center gap-4 lg:gap-5 text-xs lg:text-sm font-medium">
+          <nav aria-label="主导航" className="hidden md:flex items-center gap-6 text-sm font-medium">
             {navItems.map((item) => (
               <button
                 key={item.id}
@@ -289,14 +286,6 @@ export default function App() {
             leaders={status.leaders}
             leadersKey={leadersKey}
             onOpenLeadersModal={() => setLeadersModalOpen(true)}
-          />
-        ) : activeTab === 'studio' ? (
-          <AlphaStudioView
-            token={token}
-            status={status}
-            activeStep={studioStep}
-            onActiveStepChange={setStudioStep}
-            onStatusUpdated={(next) => setStatus(next)}
           />
         ) : (
           <LogsView logs={status.logs} status={status} />

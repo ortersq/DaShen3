@@ -285,7 +285,7 @@ export function LeadersConfigModal({
             <div className="hidden sm:grid sm:grid-cols-[150px_1fr_110px_42px] gap-2 px-2 text-[11px] text-slate-400 font-medium">
               <span>自定义别名</span>
               <span>Hyperliquid 钱包地址 (0x...)</span>
-              <span>跟单比例 (%)</span>
+              <span>占总资金比例 (%)</span>
               <span className="text-center">删除</span>
             </div>
 
