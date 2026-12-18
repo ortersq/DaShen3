@@ -319,7 +319,7 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
               role="tab"
               aria-selected={subTab === 'audit'}
               onClick={() => setSubTab('audit')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${
+              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
                 subTab === 'audit'
                   ? 'bg-blue-600 text-white'
                   : 'text-slate-400 hover:text-slate-100'
@@ -332,7 +332,7 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
               role="tab"
               aria-selected={subTab === 'raw'}
               onClick={() => setSubTab('raw')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${
+              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
                 subTab === 'raw'
                   ? 'bg-blue-600 text-white'
                   : 'text-slate-400 hover:text-slate-100'
@@ -549,14 +549,14 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
               <table className="w-full text-left border-collapse text-xs">
                 <thead className="bg-[#090d14] text-slate-400 border-b border-white/10">
                   <tr>
-                    <th className="py-2.5 px-2.5 font-medium whitespace-nowrap">序号/时间(UTC+8)</th>
-                    <th className="py-2.5 px-2.5 font-medium whitespace-nowrap">大神 · 币种 · 模式</th>
-                    <th className="py-2.5 px-2.5 font-medium whitespace-nowrap">大神链上触发</th>
-                    <th className="py-2.5 px-2.5 font-medium whitespace-nowrap">比例 & 仓位演变</th>
-                    <th className="py-2.5 px-2.5 font-medium text-right whitespace-nowrap">
+                    <th className="py-2.5 px-3 font-medium whitespace-nowrap">序号/时间(UTC+8)</th>
+                    <th className="py-2.5 px-3 font-medium whitespace-nowrap">大神 · 币种 · 模式</th>
+                    <th className="py-2.5 px-3 font-medium whitespace-nowrap">大神链上触发</th>
+                    <th className="py-2.5 px-3 font-medium whitespace-nowrap">比例 & 仓位演变</th>
+                    <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">
                       我方执行 / 滑点对比
                     </th>
-                    <th className="py-2.5 px-2.5 font-medium whitespace-nowrap">结果与明细原因</th>
+                    <th className="py-2.5 px-3 font-medium whitespace-nowrap">结果与明细原因</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/8">
@@ -718,7 +718,7 @@ function AuditRowGroup({
   return (
     <>
       <tr className="hover:bg-white/[0.03] transition-colors align-top">
-        <td className="py-2.5 px-2.5 font-mono tabular-nums whitespace-nowrap">
+        <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">
           <button
             type="button"
             onClick={onToggle}
@@ -743,26 +743,23 @@ function AuditRowGroup({
           </button>
         </td>
 
-        <td className="py-2.5 px-2.5 whitespace-nowrap">
+        <td className="py-2.5 px-3 whitespace-nowrap">
           <div className="font-medium text-white">
             {r.leaderName} · <span className="font-mono text-blue-300">{r.coin}</span>
           </div>
           <div className="text-[11px] text-slate-400 mt-0.5 font-mono">
-            {r.mode} · {r.myActionLabel}
+            {r.mode} · {r.category} · {r.myActionLabel}
           </div>
         </td>
 
-        <td className="py-2.5 px-2.5 font-mono tabular-nums">
+        <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">
           {r.leaderFillCount > 0 ? (
             <>
-              <div className="text-slate-200 whitespace-nowrap">
+              <div className="text-slate-200">
                 {r.leaderFillCount}笔 · 净 {r.leaderNetSz >= 0 ? '+' : ''}
                 {fmtNum(r.leaderNetSz)} @ ${fmtNum(r.leaderVwapPx, 4)}
               </div>
-              <div
-                className="text-[11px] text-slate-400 mt-0.5 max-w-[220px] truncate"
-                title={r.leaderTidsSummary ? `tid:${r.leaderTidsSummary}` : undefined}
-              >
+              <div className="text-[11px] text-slate-400 mt-0.5">
                 额 {fmtUsd(r.leaderTotalNotionalUsd)}
                 {Math.abs(r.leaderClosedPnlUsd) > 0.001
                   ? ` · 盈亏 ${fmtSignedUsd(r.leaderClosedPnlUsd)}`
@@ -771,21 +768,21 @@ function AuditRowGroup({
               </div>
             </>
           ) : (
-            <span className="text-slate-500 whitespace-nowrap">系统巡检/手动触发</span>
+            <span className="text-slate-500">系统巡检/手动触发</span>
           )}
         </td>
 
-        <td className="py-2.5 px-2.5 font-mono tabular-nums whitespace-nowrap">
+        <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">
           <div className="text-slate-200">
             比例 {r.ratio.toFixed(6)} ({r.leaderWeightPct}%)
           </div>
           <div className="text-[11px] text-slate-400 mt-0.5">
-            V:{fmtNum(r.curVirtualPos)}→{fmtNum(r.afterVirtualPos)} · P:{fmtNum(r.pendBefore)}→
+            V: {fmtNum(r.curVirtualPos)} → {fmtNum(r.afterVirtualPos)} · P: {fmtNum(r.pendBefore)} →{' '}
             {fmtNum(r.pendAfter)}
           </div>
         </td>
 
-        <td className="py-2.5 px-2.5 font-mono tabular-nums text-right whitespace-nowrap">
+        <td className="py-2.5 px-3 font-mono tabular-nums text-right whitespace-nowrap">
           {r.myFilledSz > 0 ? (
             <>
               <div className="text-slate-100">
@@ -809,13 +806,11 @@ function AuditRowGroup({
           )}
         </td>
 
-        <td className="py-2.5 px-2.5 min-w-[170px] max-w-[260px]">
+        <td className="py-2.5 px-3 min-w-[220px]">
           <div className={`font-medium ${OUTCOME_TEXT_CLASS[r.outcome]}`}>
             {OUTCOME_LABEL[r.outcome]}
           </div>
-          <div className="text-[11px] text-slate-400 mt-0.5 break-words line-clamp-2" title={r.reason}>
-            {r.reason}
-          </div>
+          <div className="text-[11px] text-slate-400 mt-0.5 break-words">{r.reason}</div>
         </td>
       </tr>
 
@@ -900,34 +895,34 @@ function AuditRowGroup({
                   <table className="w-full text-left border-collapse text-[11px] font-mono tabular-nums">
                     <thead className="bg-[#101622] text-slate-400 border-b border-white/10">
                       <tr>
-                        <th className="py-1.5 px-2 whitespace-nowrap">来源 · 时间(UTC+8)</th>
-                        <th className="py-1.5 px-2 whitespace-nowrap">动作/方向</th>
-                        <th className="py-1.5 px-2 text-right whitespace-nowrap">价格</th>
-                        <th className="py-1.5 px-2 text-right whitespace-nowrap">数量</th>
-                        <th className="py-1.5 px-2 text-right whitespace-nowrap">名义额</th>
-                        <th className="py-1.5 px-2 text-right whitespace-nowrap">前仓位 → 平仓PnL</th>
-                        <th className="py-1.5 px-2 whitespace-nowrap">TID / OID / 哈希</th>
+                        <th className="py-1.5 px-2.5">来源 · 时间(UTC+8)</th>
+                        <th className="py-1.5 px-2.5">动作/方向</th>
+                        <th className="py-1.5 px-2.5 text-right">价格</th>
+                        <th className="py-1.5 px-2.5 text-right">数量</th>
+                        <th className="py-1.5 px-2.5 text-right">名义额</th>
+                        <th className="py-1.5 px-2.5 text-right">前仓位 → 平仓PnL</th>
+                        <th className="py-1.5 px-2.5">TID / OID / 哈希</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/8 text-slate-300">
                       {r.leaderFills.map((lf, idx) => (
                         <tr key={`${lf.tid}-${idx}`}>
-                          <td className="py-1.5 px-2 whitespace-nowrap">
-                            {lf.source.toUpperCase()} · {lf.timeStr.slice(5)}
+                          <td className="py-1.5 px-2.5 whitespace-nowrap">
+                            {lf.source.toUpperCase()} · {lf.timeStr}
                           </td>
-                          <td className="py-1.5 px-2 whitespace-nowrap">
+                          <td className="py-1.5 px-2.5 whitespace-nowrap">
                             {lf.dir || (lf.side === 'B' ? '买入' : '卖出')} (
                             {lf.crossed ? 'Taker' : 'Maker'})
                           </td>
-                          <td className="py-1.5 px-2 text-right whitespace-nowrap">${lf.px}</td>
-                          <td className="py-1.5 px-2 text-right whitespace-nowrap">{lf.sz}</td>
-                          <td className="py-1.5 px-2 text-right whitespace-nowrap">
+                          <td className="py-1.5 px-2.5 text-right whitespace-nowrap">${lf.px}</td>
+                          <td className="py-1.5 px-2.5 text-right whitespace-nowrap">{lf.sz}</td>
+                          <td className="py-1.5 px-2.5 text-right whitespace-nowrap">
                             ${lf.notional.toFixed(2)}
                           </td>
-                          <td className="py-1.5 px-2 text-right whitespace-nowrap">
+                          <td className="py-1.5 px-2.5 text-right whitespace-nowrap">
                             {lf.startPosition} · {fmtSignedUsd(lf.closedPnl)}
                           </td>
-                          <td className="py-1.5 px-2 whitespace-nowrap">
+                          <td className="py-1.5 px-2.5 whitespace-nowrap">
                             <span className="text-slate-400">
                               tid:{lf.tid} · oid:{lf.oid || '-'}
                             </span>

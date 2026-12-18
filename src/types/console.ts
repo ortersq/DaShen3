@@ -5,6 +5,13 @@ import type {
 import type { LeaderTradeReplayStats } from '../engine/tradeReplay';
 import type { AuditLogSummary, CopyAuditRecord } from '../engine/auditLogger';
 
+import type {
+  Leader1yStats,
+  AlignedTimelineRow,
+} from '../engine/performanceCurve';
+import type { LeaderTradeReplayStats } from '../engine/tradeReplay';
+import type { AuditLogSummary, CopyAuditRecord } from '../engine/auditLogger';
+
 export type KeyMode = 'unconfigured' | 'readonly' | 'full';
 
 export interface PositionSnapshot {

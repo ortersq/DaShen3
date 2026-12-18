@@ -2,27 +2,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { CopyAuditRecord } from '../engine/auditLogger';
 
-const DEFAULT_AUDIT_DIR = path.resolve(process.cwd(), '.cache');
+const AUDIT_DIR = path.resolve(process.cwd(), '.cache');
+const AUDIT_JSONL_PATH = path.join(AUDIT_DIR, 'copy_audit_records.jsonl');
+const RUNTIME_LOG_PATH = path.join(AUDIT_DIR, 'runtime_logs.log');
+
 const MAX_MEMORY_RECORDS = 15_000;
 const MAX_RUNTIME_LOG_BYTES = 8 * 1024 * 1024; // 8 MB soft trim threshold
 
 export class CopyAuditStore {
-  private readonly auditDir: string;
-  private readonly auditJsonlPath: string;
-  private readonly runtimeLogPath: string;
   private records: CopyAuditRecord[] = [];
   private nextSeq = 1;
   private loaded = false;
 
-  constructor(baseDir = DEFAULT_AUDIT_DIR) {
-    this.auditDir = baseDir;
-    this.auditJsonlPath = path.join(baseDir, 'copy_audit_records.jsonl');
-    this.runtimeLogPath = path.join(baseDir, 'runtime_logs.log');
-  }
-
   private ensureDir(): void {
-    if (!fs.existsSync(this.auditDir)) {
-      fs.mkdirSync(this.auditDir, { recursive: true });
+    if (!fs.existsSync(AUDIT_DIR)) {
+      fs.mkdirSync(AUDIT_DIR, { recursive: true });
     }
   }
 
@@ -31,8 +25,8 @@ export class CopyAuditStore {
     this.loaded = true;
     try {
       this.ensureDir();
-      if (fs.existsSync(this.auditJsonlPath)) {
-        const content = fs.readFileSync(this.auditJsonlPath, 'utf8');
+      if (fs.existsSync(AUDIT_JSONL_PATH)) {
+        const content = fs.readFileSync(AUDIT_JSONL_PATH, 'utf8');
         const lines = content.split('\n').filter((l) => l.trim().length > 0);
         const parsed: CopyAuditRecord[] = [];
         for (const line of lines) {
@@ -73,7 +67,7 @@ export class CopyAuditStore {
     }
     try {
       this.ensureDir();
-      fs.appendFileSync(this.auditJsonlPath, JSON.stringify(record) + '\n', 'utf8');
+      fs.appendFileSync(AUDIT_JSONL_PATH, JSON.stringify(record) + '\n', 'utf8');
     } catch {
       // ignore disk write issues in read-only containers
     }
@@ -87,8 +81,8 @@ export class CopyAuditStore {
   public getRawJsonl(): string {
     this.init();
     try {
-      if (fs.existsSync(this.auditJsonlPath)) {
-        return fs.readFileSync(this.auditJsonlPath, 'utf8');
+      if (fs.existsSync(AUDIT_JSONL_PATH)) {
+        return fs.readFileSync(AUDIT_JSONL_PATH, 'utf8');
       }
     } catch {
       // fallback to memory
@@ -101,8 +95,8 @@ export class CopyAuditStore {
     this.records = [];
     this.nextSeq = 1;
     try {
-      if (fs.existsSync(this.auditJsonlPath)) {
-        fs.writeFileSync(this.auditJsonlPath, '', 'utf8');
+      if (fs.existsSync(AUDIT_JSONL_PATH)) {
+        fs.writeFileSync(AUDIT_JSONL_PATH, '', 'utf8');
       }
     } catch {
       // ignore
@@ -112,16 +106,16 @@ export class CopyAuditStore {
   public appendRuntimeLogLine(line: string): void {
     try {
       this.ensureDir();
-      if (fs.existsSync(this.runtimeLogPath)) {
-        const stat = fs.statSync(this.runtimeLogPath);
+      if (fs.existsSync(RUNTIME_LOG_PATH)) {
+        const stat = fs.statSync(RUNTIME_LOG_PATH);
         if (stat.size > MAX_RUNTIME_LOG_BYTES) {
-          const prev = fs.readFileSync(this.runtimeLogPath, 'utf8');
+          const prev = fs.readFileSync(RUNTIME_LOG_PATH, 'utf8');
           const lines = prev.split('\n');
           const kept = lines.slice(Math.max(0, lines.length - 8000)).join('\n');
-          fs.writeFileSync(this.runtimeLogPath, kept + '\n', 'utf8');
+          fs.writeFileSync(RUNTIME_LOG_PATH, kept + '\n', 'utf8');
         }
       }
-      fs.appendFileSync(this.runtimeLogPath, line + '\n', 'utf8');
+      fs.appendFileSync(RUNTIME_LOG_PATH, line + '\n', 'utf8');
     } catch {
       // ignore
     }
@@ -129,8 +123,8 @@ export class CopyAuditStore {
 
   public readRuntimeLogTail(limit = 300): string[] {
     try {
-      if (!fs.existsSync(this.runtimeLogPath)) return [];
-      const content = fs.readFileSync(this.runtimeLogPath, 'utf8');
+      if (!fs.existsSync(RUNTIME_LOG_PATH)) return [];
+      const content = fs.readFileSync(RUNTIME_LOG_PATH, 'utf8');
       const lines = content.split('\n').filter((l) => l.length > 0);
       return lines.slice(Math.max(0, lines.length - limit));
     } catch {
@@ -140,8 +134,8 @@ export class CopyAuditStore {
 
   public getFullRuntimeLogText(): string {
     try {
-      if (fs.existsSync(this.runtimeLogPath)) {
-        return fs.readFileSync(this.runtimeLogPath, 'utf8');
+      if (fs.existsSync(RUNTIME_LOG_PATH)) {
+        return fs.readFileSync(RUNTIME_LOG_PATH, 'utf8');
       }
     } catch {
       // ignore
