@@ -103,6 +103,9 @@ export interface ConsoleStatus {
   lastRestPollTime: string;
   engineHeartbeat: string;
   uptime: string;
+  /** Backend engine/process start time shown as the latest service restart, Beijing time. */
+  lastRestartAt: string;
+  lastRestartAtMs: number;
   account: AccountSnapshot;
   leaders: LeaderSnapshot[];
   logs: string[];
@@ -243,4 +246,3 @@ export interface DailyReportsResponse {
   hasMasterAddress: boolean;
   error?: string;
 }
-

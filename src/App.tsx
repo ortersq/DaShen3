@@ -253,6 +253,13 @@ export default function App() {
               <Clock className="w-3.5 h-3.5 text-sky-300" />
               最后修改：{APP_BUILD_INFO.lastModified}（北京时间）
             </span>
+            <span
+              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1 font-mono font-semibold text-emerald-100"
+              data-testid="app-last-restart"
+            >
+              <Clock className="w-3.5 h-3.5 text-emerald-300" />
+              最后重启：{status ? `${status.lastRestartAt}（北京时间）` : '读取中...'}
+            </span>
           </div>
           <span className="text-[11px] text-slate-400">
             版本信息由 Git 提交自动写入 · 发布时间均为北京时间

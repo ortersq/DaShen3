@@ -3792,6 +3792,8 @@ export class HyperliquidCopyEngine {
       lastRestPollTime: lastRestPollStr,
       engineHeartbeat: '正常运行 (1.5~4s 滑动批处理 / 12s 巡检)',
       uptime,
+      lastRestartAt: formatTz8Second(this.startTimeMs),
+      lastRestartAtMs: this.startTimeMs,
       account: this.accountSnapshot,
       leaders,
       logs: [...this.recentLogs],

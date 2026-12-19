@@ -22,6 +22,7 @@ import type {
   RawRuntimeLogsResponse,
 } from '../types/console';
 import { fmtSignedUsd, fmtUsd } from '../utils/format';
+import { newestFirst } from '../utils/logs';
 
 interface LogsViewProps {
   token: string;
@@ -87,7 +88,7 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
   const [rawLimit, setRawLimit] = useState<number>(1000);
   const [rawData, setRawData] = useState<RawRuntimeLogsResponse | null>(null);
   const [rawLoading, setRawLoading] = useState(false);
-  const [autoScroll, setAutoScroll] = useState(true);
+  const [autoScrollTop, setAutoScrollTop] = useState(true);
   const [copiedReport, setCopiedReport] = useState(false);
 
   // Daily 09:00 AM Report & Open-Cycle Diagnostics state
@@ -312,6 +313,7 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
       '================== HL 自适应跟单台 · 对账与诊断报告 ==================',
       `生成时间: ${now} (UTC+8)`,
       `运行时长: ${status.uptime}`,
+      `最后重启: ${status.lastRestartAt} (UTC+8)`,
       `运行模式: ${status.dryRun ? '模拟演习 DRY_RUN' : '实盘交易 LIVE'} | XYZ美股: ${status.followXyz ? '已开启' : '关闭'}`,
       `密钥状态: ${status.keyMode === 'full' ? '完整签名就绪' : status.keyMode === 'readonly' ? '只读地址' : '未配置'} (主地址: ${status.masterAddressMasked || '未绑定'})`,
       `引擎心跳: ${status.engineHeartbeat} | 上次REST补漏: ${status.lastRestPollTime}`,
@@ -331,7 +333,7 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
       ),
       '',
       '------------------ 最近运行文本日志 (最新 60 条) ------------------',
-      ...(rawData?.lines ?? logs).slice(-60),
+      ...newestFirst(rawData?.lines ?? logs).slice(0, 60),
       '========================================================================',
     ];
     return lines.join('\n');
@@ -347,11 +349,13 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
     }
   }
 
-  const rawDisplayLines = rawData?.lines
+  const rawSourceLines = rawData
     ? rawData.lines
     : rawQuery.trim()
       ? logs.filter((l) => l.toLowerCase().includes(rawQuery.trim().toLowerCase()))
       : logs;
+  // API keeps chronological order for export; the console shows newest first.
+  const rawDisplayLines = newestFirst(rawSourceLines);
 
   const summary = auditData?.summary;
   const records = auditData?.records ?? [];
@@ -783,15 +787,18 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
             <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
               <input
                 type="checkbox"
-                checked={autoScroll}
-                onChange={(e) => setAutoScroll(e.target.checked)}
+                checked={autoScrollTop}
+                onChange={(e) => setAutoScrollTop(e.target.checked)}
                 className="accent-blue-500"
               />
-              自动滚到底部 (最新在下)
+              自动回到顶部 (最新在上)
             </label>
+            <span className="text-[11px] text-sky-300" data-testid="raw-log-order">
+              倒序显示：最新日志在最上方
+            </span>
           </div>
 
-          <RawLogBox lines={rawDisplayLines} autoScroll={autoScroll} />
+          <RawLogBox lines={rawDisplayLines} autoScrollTop={autoScrollTop} />
         </section>
       ) : (
         <DailyReportsSubView
@@ -1346,14 +1353,14 @@ function AuditRowGroup({
   );
 }
 
-function RawLogBox({ lines, autoScroll }: { lines: string[]; autoScroll: boolean }) {
+function RawLogBox({ lines, autoScrollTop }: { lines: string[]; autoScrollTop: boolean }) {
   const [boxEl, setBoxEl] = useState<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (autoScroll && boxEl) {
-      boxEl.scrollTop = boxEl.scrollHeight;
+    if (autoScrollTop && boxEl) {
+      boxEl.scrollTop = 0;
     }
-  }, [lines.length, autoScroll, boxEl]);
+  }, [lines.length, autoScrollTop, boxEl]);
 
   return (
     <div

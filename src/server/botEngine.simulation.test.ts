@@ -834,3 +834,17 @@ test('engine simulation: stale or failed leader NAV data blocks new opens but re
     h.cleanup();
   }
 });
+
+test('engine snapshot exposes the latest backend restart time in Beijing time', () => {
+  const h = createHarness();
+  try {
+    const expectedStartMs = Date.parse('2026-12-19T14:40:05+08:00');
+    h.e.startTimeMs = expectedStartMs;
+    const snapshot = h.engine.getStatusSnapshot();
+    assert.equal(snapshot.lastRestartAtMs, expectedStartMs);
+    assert.equal(snapshot.lastRestartAt, '2026-12-19 14:40:05');
+    assert.match(snapshot.uptime, /\d+小时/);
+  } finally {
+    h.cleanup();
+  }
+});
