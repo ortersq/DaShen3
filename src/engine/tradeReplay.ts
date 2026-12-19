@@ -107,6 +107,9 @@ export interface LeaderTradeReplayStats {
   closeTakerVolumePct: number;
   skippedSmallOrders: number;
   skippedSmallVolumeUsd: number;
+  /** Closes of positions that existed before the replay window and were not copied. */
+  skippedInheritedOrders: number;
+  skippedInheritedVolumeUsd: number;
   passRateOrderPct: number;
   passRateVolumePct: number;
   dailyPoints: ReplayDailyPoint[];
@@ -122,6 +125,13 @@ export interface ReplayOptions {
   xyzTakerBps?: number;
   slippageBps?: number;
   applyFeeAndSlippage?: boolean;
+  /**
+   * Default false to match the live engine, which starts with an empty virtual
+   * ledger and does not adopt pre-existing leader positions. Set true only for
+   * an explicitly hypothetical backtest that assumes those old positions were
+   * already held at the allocated size.
+   */
+  inheritExistingPositions?: boolean;
   startMs?: number;
   endMs?: number;
 }
@@ -299,6 +309,7 @@ export function replayLeaderFills(
   const xyzTakerRate = (options.xyzTakerBps ?? 7.0) / 10000;
   const slipRate = (options.slippageBps ?? 2.0) / 10000;
   const applyFriction = options.applyFeeAndSlippage ?? true;
+  const inheritExistingPositions = options.inheritExistingPositions === true;
 
   const defaultFloor =
     options.floorEquityUsd && options.floorEquityUsd > 0
@@ -346,6 +357,8 @@ export function replayLeaderFills(
       closeTakerVolumePct: 0,
       skippedSmallOrders: 0,
       skippedSmallVolumeUsd: 0,
+      skippedInheritedOrders: 0,
+      skippedInheritedVolumeUsd: 0,
       passRateOrderPct: 0,
       passRateVolumePct: 0,
       dailyPoints: [],
@@ -378,6 +391,8 @@ export function replayLeaderFills(
   let netCopyPnlUsd = 0;
   let skippedSmallOrders = 0;
   let skippedSmallVolumeUsd = 0;
+  let skippedInheritedOrders = 0;
+  let skippedInheritedVolumeUsd = 0;
   let passedOrders = 0;
   let passedLeaderVolumeUsd = 0;
 
@@ -425,7 +440,10 @@ export function replayLeaderFills(
     if (!book) {
       book = {
         leaderPos: ord.startPosition,
-        copiedPos: ord.startPosition !== 0 ? ord.startPosition * netRatio : 0,
+        copiedPos:
+          inheritExistingPositions && ord.startPosition !== 0
+            ? ord.startPosition * netRatio
+            : 0,
         copiedAvgEntry: ord.avgPx,
         initialized: true,
       };
@@ -506,7 +524,15 @@ export function replayLeaderFills(
       const flipCopyUsd = flipRemainLeaderAbs * netRatio * ord.avgPx;
       const totalIntendedCloseAndFlipUsd = copiedCloseUsd + flipCopyUsd;
 
-      if (copiedCloseUsd > 0 && copiedCloseUsd < minOrderUsd && flipCopyUsd < minOrderUsd) {
+      if (copiedCloseUsd <= 1e-12 && flipCopyUsd < minOrderUsd) {
+        // This is a close of a position that predates our copied book. The live
+        // engine starts flat, so there is nothing to realize and no order to
+        // count as passed. Exclude it from both gross and net benchmarks.
+        skipped = true;
+        skippedInheritedOrders += 1;
+        skippedInheritedVolumeUsd += ord.notionalUsd;
+        ordGrossScaledPnl = 0;
+      } else if (copiedCloseUsd > 0 && copiedCloseUsd < minOrderUsd && flipCopyUsd < minOrderUsd) {
         // Hyperliquid still allows reduce-only close above dust, or if totally dust (<$10.5 and not full close), mark tiny-order warning only when remaining != full close
         if (closeFrac < 0.999) {
           skipped = true;
@@ -775,11 +801,23 @@ export function replayLeaderFills(
       closeTotalUsd > 0 ? Number(((closeTakerUsd / closeTotalUsd) * 100).toFixed(1)) : 0,
     skippedSmallOrders,
     skippedSmallVolumeUsd: Number(skippedSmallVolumeUsd.toFixed(2)),
+    skippedInheritedOrders,
+    skippedInheritedVolumeUsd: Number(skippedInheritedVolumeUsd.toFixed(2)),
     passRateOrderPct:
-      orders.length > 0 ? Number(((passedOrders / orders.length) * 100).toFixed(1)) : 100,
+      orders.length - skippedInheritedOrders > 0
+        ? Number(
+            ((passedOrders / (orders.length - skippedInheritedOrders)) * 100).toFixed(1)
+          )
+        : 100,
     passRateVolumePct:
-      leaderTotalVolumeUsd > 0
-        ? Number(((passedLeaderVolumeUsd / leaderTotalVolumeUsd) * 100).toFixed(1))
+      leaderTotalVolumeUsd - skippedInheritedVolumeUsd > 0
+        ? Number(
+            (
+              (passedLeaderVolumeUsd /
+                (leaderTotalVolumeUsd - skippedInheritedVolumeUsd)) *
+              100
+            ).toFixed(1)
+          )
         : 100,
     dailyPoints,
     monthlyRows,
@@ -1050,10 +1088,14 @@ export function synthesizeTradeReplays(
     const scale = (initialCapitalUsd * normW[r.address]) / Math.max(1, r.allocatedUsd);
     exactWeightedFees += r.copyFeesUsd * scale;
     exactWeightedSlip += r.copySlippageUsd * scale;
-    sumTotalOrders += r.totalOrders;
-    sumPassOrders += r.totalOrders - r.skippedSmallOrders;
-    sumTotalVol += r.leaderTotalVolumeUsd;
-    sumPassVol += r.leaderTotalVolumeUsd - r.skippedSmallVolumeUsd;
+    const inheritedOrders = r.skippedInheritedOrders ?? 0;
+    const inheritedVol = r.skippedInheritedVolumeUsd ?? 0;
+    // Legacy closes are not actionable by a fresh copy account; exclude them
+    // from the pass-rate denominator instead of counting them as passes.
+    sumTotalOrders += r.totalOrders - inheritedOrders;
+    sumPassOrders += r.totalOrders - r.skippedSmallOrders - inheritedOrders;
+    sumTotalVol += r.leaderTotalVolumeUsd - inheritedVol;
+    sumPassVol += r.leaderTotalVolumeUsd - r.skippedSmallVolumeUsd - inheritedVol;
   }
   totalCopyFeesUsd = exactWeightedFees;
   totalCopySlippageUsd = exactWeightedSlip;

@@ -39,6 +39,68 @@ test('buildEquityLookup uses only the latest snapshot known at decision time', (
   assert.equal(buildEquityLookup([], 250)(1234), 1000);
 });
 
+test('replayLeaderFills starts flat by default and excludes legacy-position closes', () => {
+  const fills: RawFillInput[] = [
+    {
+      time: BASE_TS,
+      coin: 'LEGACY',
+      side: 'A',
+      dir: 'Close Long',
+      px: 200,
+      sz: 10,
+      closedPnl: 1000,
+      fee: 1,
+      crossed: true,
+      oid: 1,
+      tid: 1,
+      startPosition: 10,
+    },
+    {
+      time: BASE_TS + 1000,
+      coin: 'NEW',
+      side: 'B',
+      dir: 'Open Long',
+      px: 100,
+      sz: 10,
+      closedPnl: 0,
+      fee: 0.45,
+      crossed: true,
+      oid: 2,
+      tid: 2,
+      startPosition: 0,
+    },
+  ];
+  const common = {
+    allocatedUsd: 5000,
+    avHistory: [
+      [BASE_TS - DAY_MS, 100000] as [number, number],
+      [BASE_TS + DAY_MS, 100000] as [number, number],
+    ],
+    floorEquityUsd: 50000,
+    applyFeeAndSlippage: false,
+  };
+
+  // Live-compatible default: old LEGACY position is not adopted, so its close
+  // neither realizes PnL nor gets counted as a passed order. The new NEW open is copied.
+  const fresh = replayLeaderFills('0xfresh', 'Fresh', fills, common);
+  assert.equal(fresh.skippedInheritedOrders, 1);
+  assert.equal(fresh.skippedSmallOrders, 0);
+  assert.equal(fresh.netCopyPnlUsd, 0);
+  assert.equal(fresh.grossScaledPnlUsd, 0);
+  assert.equal(fresh.passRateOrderPct, 100);
+  assert.ok(fresh.copyTotalVolumeUsd > 49 && fresh.copyTotalVolumeUsd < 51);
+
+  // Explicit hypothetical opt-in reproduces the old assumption for comparison only.
+  const inherited = replayLeaderFills('0xold', 'Old', fills, {
+    ...common,
+    inheritExistingPositions: true,
+  });
+  assert.equal(inherited.skippedInheritedOrders, 0);
+  assert.equal(inherited.netCopyPnlUsd, 50);
+  assert.equal(inherited.grossScaledPnlUsd, 50);
+  assert.equal(inherited.passRateOrderPct, 100);
+});
+
 test('groupFillsIntoOrders aggregates multi-fill orders by oid+coin+side+dir', () => {
   const fills: RawFillInput[] = [
     {
