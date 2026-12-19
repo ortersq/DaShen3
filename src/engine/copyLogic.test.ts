@@ -11,6 +11,7 @@ import {
   applyFullCloseFillToLedger,
   buildBarkNotifyUrl,
   checkAndRecordOpenWave,
+  computeCloseRetryPendingDelta,
   compute24hNetInflow,
   computeSafeLeaderRatio,
   determineAutoWeights,
@@ -22,6 +23,7 @@ import {
   prioritizeBatchesForFlush,
   roundHlPrice,
   shouldAdvanceRestPoll,
+  shouldRetryOrphanClose,
   sortFillsChronologically,
 } from './copyLogic';
 
@@ -341,6 +343,104 @@ test('applyFullCloseFillToLedger preserves residual after a partial full-close f
 
   // Dust remaining within epsilon is normalized to flat.
   assert.equal(applyFullCloseFillToLedger({ curV: 0.1, filledSz: 0.099999999 }).fullyClosed, true);
+});
+
+test('computeCloseRetryPendingDelta queues only the safe close leg on rejected reversals', () => {
+  // Partial long reduction: retry exactly the intended sell amount.
+  assert.equal(
+    computeCloseRetryPendingDelta({ curV: 1, existingPending: 0, batchCloseDelta: -0.4 }),
+    -0.4
+  );
+
+  // Long -> short reversal: never queue the -2 net flip, only the -1 close leg.
+  assert.equal(
+    computeCloseRetryPendingDelta({ curV: 1, existingPending: 0, batchCloseDelta: -1 }),
+    -1
+  );
+
+  // Existing close retry is combined with the new closing leg.
+  assert.equal(
+    computeCloseRetryPendingDelta({ curV: 1, existingPending: -0.2, batchCloseDelta: -0.3 }),
+    -0.5
+  );
+
+  // Short reduction uses a positive buy-back delta.
+  assert.equal(
+    computeCloseRetryPendingDelta({ curV: -1, existingPending: 0, batchCloseDelta: 0.6 }),
+    0.6
+  );
+
+  // Pure open/add has no close leg; never fabricate a retry.
+  assert.equal(
+    computeCloseRetryPendingDelta({ curV: 1, existingPending: 0, batchCloseDelta: 0 }),
+    0
+  );
+
+  // Even malformed close-side input is capped at flattening, never reversing.
+  assert.equal(
+    computeCloseRetryPendingDelta({ curV: 1, existingPending: 0, batchCloseDelta: -1.5 }),
+    -1
+  );
+  assert.equal(
+    computeCloseRetryPendingDelta({ curV: 0, existingPending: -0.2, batchCloseDelta: -0.3 }),
+    0
+  );
+});
+
+test('shouldRetryOrphanClose retries failed reversals only for the full close leg', () => {
+  // Normal full-close orphan: leader flat.
+  assert.equal(
+    shouldRetryOrphanClose({ curV: 1, pendingDelta: -1, leaderPosition: 0 }),
+    true
+  );
+
+  // Leader still holds the same side: do not assume it has exited.
+  assert.equal(
+    shouldRetryOrphanClose({ curV: 1, pendingDelta: -1, leaderPosition: 0.5 }),
+    false
+  );
+
+  // Failed long -> short reversal: leader flipped, retry closing the stale long.
+  assert.equal(
+    shouldRetryOrphanClose({ curV: 1, pendingDelta: -1, leaderPosition: -0.8 }),
+    true
+  );
+
+  // Failed short -> long reversal uses the opposite signs.
+  assert.equal(
+    shouldRetryOrphanClose({ curV: -2, pendingDelta: 2, leaderPosition: 1.5 }),
+    true
+  );
+
+  // A partial reduction is not a failed reversal and must not auto-close everything.
+  assert.equal(
+    shouldRetryOrphanClose({ curV: 1, pendingDelta: -0.4, leaderPosition: -0.5 }),
+    false
+  );
+  assert.equal(
+    shouldRetryOrphanClose({
+      curV: 1,
+      pendingDelta: -0.4,
+      leaderPosition: -0.5,
+      onlyReduce: true,
+    }),
+    false
+  );
+  assert.equal(
+    shouldRetryOrphanClose({
+      curV: 1,
+      pendingDelta: -0.4,
+      leaderPosition: 0,
+      onlyReduce: true,
+    }),
+    true
+  );
+
+  // Same-direction pending is an open/add, never an orphan close.
+  assert.equal(
+    shouldRetryOrphanClose({ curV: 1, pendingDelta: 0.5, leaderPosition: 0 }),
+    false
+  );
 });
 
 test('checkAndRecordOpenWave allows full 15 waves and trips only on 16th without mutating lastCoinWave', () => {

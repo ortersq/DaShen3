@@ -786,6 +786,69 @@ export function applyFullCloseFillToLedger(params: {
   };
 }
 
+/**
+ * Build the signed close-side delta that should be retried after a reversal or
+ * close batch is explicitly rejected/unfilled. Open-side exposure is never
+ * queued here: recovery must first reduce the old position, capped at flat.
+ */
+export function computeCloseRetryPendingDelta(params: {
+  curV: number;
+  existingPending: number;
+  batchCloseDelta: number;
+  epsilon?: number;
+}): number {
+  const epsilon = params.epsilon ?? 1e-8;
+  if (!Number.isFinite(params.curV) || Math.abs(params.curV) <= epsilon) return 0;
+
+  const existing = Number.isFinite(params.existingPending) ? params.existingPending : 0;
+  const batchClose = Number.isFinite(params.batchCloseDelta) ? params.batchCloseDelta : 0;
+  let target = existing + batchClose;
+
+  // No net reduction of the current virtual position -> no close retry.
+  if (!Number.isFinite(target) || target * params.curV >= -epsilon) return 0;
+
+  // A reversal may intend to open a larger opposite position. On failure only
+  // the leg that closes the existing position is safe to retry automatically.
+  if (Math.abs(target) > Math.abs(params.curV) + epsilon) target = -params.curV;
+  return Number(target.toFixed(8));
+}
+
+/**
+ * Gate automatic orphan-close retries. A normal pending close is retried when
+ * the leader is flat. A failed reversal is the exception: the leader has
+ * flipped, so a pending delta that flattens our old virtual position may be
+ * retried to remove stale exposure. Partial closes still require onlyReduce,
+ * and even then a reversed leader only permits a full-close pending delta.
+ */
+export function shouldRetryOrphanClose(params: {
+  curV: number;
+  pendingDelta: number;
+  leaderPosition: number;
+  onlyReduce?: boolean;
+  epsilon?: number;
+  fullCloseTolerance?: number;
+}): boolean {
+  const epsilon = params.epsilon ?? 1e-8;
+  const fullCloseTolerance = params.fullCloseTolerance ?? 1e-6;
+  const { curV, pendingDelta, leaderPosition } = params;
+  if (
+    !Number.isFinite(curV) ||
+    !Number.isFinite(pendingDelta) ||
+    !Number.isFinite(leaderPosition) ||
+    Math.abs(curV) <= epsilon ||
+    curV * pendingDelta >= 0
+  ) {
+    return false;
+  }
+
+  const targetsFullClose = Math.abs(curV + pendingDelta) <= fullCloseTolerance;
+  if (!targetsFullClose && !params.onlyReduce) return false;
+
+  const leaderFlat = Math.abs(leaderPosition) <= epsilon;
+  const leaderReversed = leaderPosition * curV < 0;
+  return leaderFlat || (leaderReversed && targetsFullClose);
+}
+
 export function checkAndRecordOpenWave(params: {
   coin: string;
   nowSec: number;

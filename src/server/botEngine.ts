@@ -17,6 +17,7 @@ import {
   applyFullCloseFillToLedger,
   buildBarkNotifyUrl,
   checkAndRecordOpenWave,
+  computeCloseRetryPendingDelta,
   compute24hNetInflow,
   computeSafeLeaderRatio,
   determineAutoWeights,
@@ -29,6 +30,7 @@ import {
   prioritizeBatchesForFlush,
   roundHlPrice,
   shouldAdvanceRestPoll,
+  shouldRetryOrphanClose,
   type FillEvent,
   type LeaderConfig,
   type LedgerUpdateEvent,
@@ -2274,6 +2276,12 @@ export class HyperliquidCopyEngine {
             isIncreasingRisk,
             curV + (isBuy ? execSz : -execSz)
           );
+          const closeRetryPend = computeCloseRetryPendingDelta({
+            curV,
+            existingPending: agg.cleanedPend,
+            batchCloseDelta: agg.batchCloseDelta,
+          });
+          const hasCloseRetry = Math.abs(closeRetryPend) > 1e-8;
 
           if (isIncreasingRisk) {
             const snapAgeSec = (Date.now() - this.accountSnapshot.updatedTs) / 1000;
@@ -2286,6 +2294,9 @@ export class HyperliquidCopyEngine {
             const myNtl = this.accountSnapshot.notional ?? 0;
 
             if (myEq > 0 && notional > myEq * ENGINE_CONSTANTS.MAX_SINGLE_ORDER_MULT) {
+              if (hasCloseRetry) {
+                this.state.pendingDelta[leader][coin] = closeRetryPend;
+              }
               this.recordCopyAudit({
                 leaderAddress: leader,
                 leaderName: leaderLabel,
@@ -2306,7 +2317,7 @@ export class HyperliquidCopyEngine {
                 targetNotionalUsd: notional,
                 totalVirtualPosBefore: totalVBefore,
                 mySide: isBuy ? 'B' : 'A',
-                myActionLabel: '单笔4x风控拦截',
+                myActionLabel: hasCloseRetry ? '单笔4x风控拦截(旧仓待补平)' : '单笔4x风控拦截',
                 reason: `目标金额 $${notional.toFixed(2)} 超出账户净值($${myEq.toFixed(2)}) 的 ${
                   ENGINE_CONSTANTS.MAX_SINGLE_ORDER_MULT
                 }x 上限`,
@@ -2317,6 +2328,9 @@ export class HyperliquidCopyEngine {
             }
             if (myEq > 0 && (myNtl + batchAddedNtl + notional) / myEq > ENGINE_CONSTANTS.MAX_ACCOUNT_LEVERAGE) {
               const projectedLev = (myNtl + batchAddedNtl + notional) / myEq;
+              if (hasCloseRetry) {
+                this.state.pendingDelta[leader][coin] = closeRetryPend;
+              }
               this.recordCopyAudit({
                 leaderAddress: leader,
                 leaderName: leaderLabel,
@@ -2337,7 +2351,7 @@ export class HyperliquidCopyEngine {
                 targetNotionalUsd: notional,
                 totalVirtualPosBefore: totalVBefore,
                 mySide: isBuy ? 'B' : 'A',
-                myActionLabel: '总杠杆封顶拦截',
+                myActionLabel: hasCloseRetry ? '总杠杆封顶拦截(旧仓待补平)' : '总杠杆封顶拦截',
                 reason: `叠加后账户总杠杆将达 ${projectedLev.toFixed(2)}x > ${
                   ENGINE_CONSTANTS.MAX_ACCOUNT_LEVERAGE
                 }x 封顶`,
@@ -2360,6 +2374,9 @@ export class HyperliquidCopyEngine {
             if (!waveRes.allowed) {
               this.state.globalManualPause = true;
               this.state.globalPauseReason = `1h独立建仓波次达${ENGINE_CONSTANTS.MAX_OPENS_PER_HOUR}次熔断`;
+              if (hasCloseRetry) {
+                this.state.pendingDelta[leader][coin] = closeRetryPend;
+              }
               this.recordCopyAudit({
                 leaderAddress: leader,
                 leaderName: leaderLabel,
@@ -2380,7 +2397,7 @@ export class HyperliquidCopyEngine {
                 targetNotionalUsd: notional,
                 totalVirtualPosBefore: totalVBefore,
                 mySide: isBuy ? 'B' : 'A',
-                myActionLabel: '1h波次熔断拦截',
+                myActionLabel: hasCloseRetry ? '1h波次熔断拦截(旧仓待补平)' : '1h波次熔断拦截',
                 reason: `1小时内独立建仓波次已达 ${ENGINE_CONSTANTS.MAX_OPENS_PER_HOUR} 次上限，已全局暂停新开仓`,
               });
               this.markFillsProcessed(leader, fills);
@@ -2480,8 +2497,14 @@ export class HyperliquidCopyEngine {
             stateDirty = false;
             didTrade = true;
           } else {
-            const pendAfterFail = !isIncreasingRisk ? Number(newPend.toFixed(8)) : (this.state.pendingDelta[leader]?.[coin] ?? 0);
-            if (!isIncreasingRisk) {
+            let pendAfterFail = this.state.pendingDelta[leader]?.[coin] ?? 0;
+            if (execRes.outcome !== 'ERROR' && hasCloseRetry) {
+              // Explicitly unfilled/rejected reversal: queue only the leg that
+              // closes the old position so the orphan-close loop can recover it.
+              pendAfterFail = closeRetryPend;
+              this.state.pendingDelta[leader][coin] = closeRetryPend;
+            } else if (!isIncreasingRisk) {
+              pendAfterFail = Number(newPend.toFixed(8));
               this.state.pendingDelta[leader][coin] = pendAfterFail;
             }
             this.recordCopyAudit({
@@ -2510,7 +2533,10 @@ export class HyperliquidCopyEngine {
               totalVirtualPosBefore: totalV,
               canReduce,
               mySide: isBuy ? 'B' : 'A',
-              myActionLabel: `${baseActionLabel}(失败)`,
+              myActionLabel:
+                execRes.outcome !== 'ERROR' && hasCloseRetry
+                  ? `${baseActionLabel}(失败，旧仓待补平)`
+                  : `${baseActionLabel}(失败)`,
               myMidPx: execRes.midPx,
               myLimitPx: execRes.limitPx,
               myOid: execRes.oid,
@@ -2561,7 +2587,18 @@ export class HyperliquidCopyEngine {
 
         const leaderRem = await this.getLivePosSafe(leader, coin);
         if (this.stateEpoch !== retryEpoch) return;
-        if (leaderRem === null || Math.abs(leaderRem) > 0) continue;
+        if (leaderRem === null) continue;
+        const leaderFlat = Math.abs(leaderRem) <= 1e-8;
+        if (
+          !shouldRetryOrphanClose({
+            curV,
+            pendingDelta: pend,
+            leaderPosition: leaderRem,
+            onlyReduce: Boolean(this.state.onlyReduce[leader]),
+          })
+        ) {
+          continue;
+        }
 
         this.lastOrphanCloseRetryMs.set(retryKey, nowMs);
         const { sz: flooredCurV, szDec, supported } = await this.floorSizeCheckedAsync(coin, Math.abs(curV));
@@ -2615,11 +2652,13 @@ export class HyperliquidCopyEngine {
             mySide: curV < 0 ? 'B' : 'A',
             myActionLabel: '残留巡检清理',
             myMidPx: midPx,
-            reason: `12s 巡检核查: 大神与我方链上 ${coin} 持仓均为 0，自动清理虚拟账本`,
+            reason: `12s 巡检核查: 我方链上 ${coin} 持仓已为 0，自动清理虚拟账本`,
           });
         } else if (plan.action === 'execute') {
           const isBuy = curV < 0;
-          this.logMsg(`[自动补平] 大神已清仓 ${coin}，自动补单全平残留 ${plan.closeSz}`);
+          this.logMsg(
+            `[自动补平] ${leaderFlat ? '大神已清仓' : '大神方向已反转'} ${coin}，自动补单全平残留 ${plan.closeSz}`
+          );
           const execRes = await this.executeTrade(coin, isBuy, plan.closeSz, midPx, plan.canReduce);
           if (this.stateEpoch !== retryEpoch) return;
           if (execRes.filledSz > 0) {
@@ -2669,8 +2708,8 @@ export class HyperliquidCopyEngine {
               myOid: execRes.oid,
               orderRttMs: execRes.orderRttMs,
               reason: fullyClosed
-                ? `大神链上已清仓，12s 巡检自动补平残留 (${execRes.statusLabel})`
-                : `大神链上已清仓，自动补平仅成交 ${execRes.filledSz}/${plan.closeSz}，剩余 ${nextVirtualPos} 等待下次巡检`,
+                ? `${leaderFlat ? '大神链上已清仓' : '大神方向已反转'}，12s 巡检自动补平残留 (${execRes.statusLabel})`
+                : `${leaderFlat ? '大神链上已清仓' : '大神方向已反转'}，自动补平仅成交 ${execRes.filledSz}/${plan.closeSz}，剩余 ${nextVirtualPos} 等待下次巡检`,
             });
           } else {
             this.recordCopyAudit({
@@ -3937,5 +3976,3 @@ export class HyperliquidCopyEngine {
     return full || this.recentLogs.join('\n');
   }
 }
-
-
