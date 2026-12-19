@@ -951,7 +951,14 @@ export function checkAndRecordOpenWave(params: {
 
 export function floorSize(rawSize: number, szDecimals: number): number {
   const factor = 10 ** szDecimals;
-  return Math.floor(Math.abs(rawSize) * factor) / factor;
+  const scaled = Math.abs(rawSize) * factor;
+  if (!Number.isFinite(scaled)) return 0;
+  // Decimal inputs such as 0.29 are stored in binary as 0.289999999...;
+  // multiplying by 100 yields 28.999999999999996 and a naive floor loses a
+  // whole lot. Allow only a few floating-point ULPs, not a meaningful economic
+  // rounding tolerance, before flooring to the exchange step.
+  const ulpTolerance = Number.EPSILON * Math.max(1, scaled) * 8;
+  return Math.floor(scaled + ulpTolerance) / factor;
 }
 
 export function roundHlPrice(rawPx: number, szDecimals = 2): number {

@@ -587,6 +587,12 @@ test('v6.3 Fix #4: buildBarkNotifyUrl encodes slashes with encodeURIComponent', 
 test('floorSize and roundHlPrice follow Hyperliquid precision rules', () => {
   assert.equal(floorSize(0.123456, 3), 0.123);
   assert.equal(floorSize(-1.999, 2), 1.99);
+  // Decimal boundary cases must not lose one lot to binary floating-point error.
+  assert.equal(floorSize(0.29, 2), 0.29);
+  assert.equal(floorSize(1.15, 2), 1.15);
+  assert.equal(floorSize(0.57, 2), 0.57);
+  assert.equal(floorSize(1.005, 2), 1.0);
+  assert.equal(floorSize(-0.29, 2), 0.29);
   assert.equal(roundHlPrice(95123.456, 5), 95123);
   assert.equal(roundHlPrice(12.34567, 2), 12.346);
 });
