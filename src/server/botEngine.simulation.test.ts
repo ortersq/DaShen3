@@ -1095,3 +1095,80 @@ test('engine simulation: state write failure blocks new risk and clears after re
     h.cleanup();
   }
 });
+
+test('engine simulation: notification channel failures are truthful and do not set success cooldown', async () => {
+  const h = createHarness();
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  try {
+    h.e.notifyWebhookUrl = 'https://example.com/hook';
+    h.e.tgBotToken = 'secret-test-token';
+    h.e.tgChatId = '42';
+    globalThis.fetch = (async (input: any) => {
+      calls++;
+      if (String(input).includes('api.telegram.org')) {
+        return new Response(JSON.stringify({ ok: false, description: 'Unauthorized' }), {
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ errcode: 310000, errmsg: 'bad webhook' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+    const failed = await h.e.sendPhoneNotify('hello', 'alert', 60);
+    assert.equal(failed.length, 2);
+    assert.equal(failed.every((r: any) => r.delivered === false), true);
+    assert.equal(failed.some((r: any) => String(r.error).includes('secret-test-token')), false);
+    await h.e.sendPhoneNotify('hello', 'alert', 60);
+    assert.equal(calls, 4, 'failed delivery must be retryable rather than treated as sent');
+
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ ok: true, errcode: 0, code: 0 }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })) as typeof fetch;
+    const ok = await h.e.sendPhoneNotify('hello', 'alert', 60);
+    assert.equal(ok.length, 2);
+    assert.equal(ok.every((r: any) => r.delivered === true), true);
+    const suppressed = await h.e.sendPhoneNotify('hello', 'alert', 60);
+    assert.equal(suppressed.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    h.cleanup();
+  }
+});
+
+test('engine simulation: daily report records notification failure and manual trigger is single-flight', async () => {
+  const h = createHarness();
+  const originalFetch = globalThis.fetch;
+  try {
+    h.e.notifyWebhookUrl = 'https://example.com/hook';
+    h.e.refreshAll = async () => undefined;
+    h.e.getSyncedLeaderFillsMap = async () => new Map();
+    let releaseFetch!: () => void;
+    let fetchCalled = false;
+    globalThis.fetch = (async () => {
+      fetchCalled = true;
+      return await new Promise<Response>((resolve) => {
+        releaseFetch = () => resolve(new Response('{"ok":false}', { status: 500 }));
+      });
+    }) as typeof fetch;
+    const first = h.e.generateAndSendDailyReport(true);
+    while (!fetchCalled) await new Promise((resolve) => setTimeout(resolve, 1));
+    await assert.rejects(() => h.e.generateAndSendDailyReport(true), /正在生成/);
+    releaseFetch();
+    const report = await first;
+    assert.equal(report.notifiedChannels.delivered, false);
+    assert.equal(report.notifiedChannels.telegram, false);
+    assert.equal(report.notifiedChannels.webhook, false);
+    assert.equal(report.notifiedChannels.results[0].httpStatus, 500);
+    assert.match(report.notifiedChannels.message, /外部通知发送未完全成功/);
+    const stored = h.e.auditStore.getDailyReports().find((r: any) => r.id === report.id);
+    assert.equal(stored.notifiedChannels.delivered, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    h.cleanup();
+  }
+});

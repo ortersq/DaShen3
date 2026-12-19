@@ -396,9 +396,10 @@ async function main() {
         report,
       });
     } catch (e) {
-      res.status(500).json({
+      const message = e instanceof Error ? e.message : '生成与发送早报失败';
+      res.status(message.includes('正在生成') ? 409 : 500).json({
         ok: false,
-        error: e instanceof Error ? e.message : '生成与发送早报失败',
+        error: message,
       });
     }
   });

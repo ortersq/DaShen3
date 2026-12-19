@@ -79,10 +79,23 @@ export interface DailyReportData {
   };
   diagnosticConclusion: string;
   notifiedChannels?: {
+    /** True only when the Telegram channel was actually delivered. */
     telegram?: boolean;
+    /** True only when at least one configured webhook was actually delivered. */
     webhook?: boolean;
+    attempted?: boolean;
+    delivered?: boolean;
+    results?: NotificationDeliveryResult[];
     message?: string;
   };
+}
+
+export interface NotificationDeliveryResult {
+  channel: 'telegram' | 'webhook';
+  configured: boolean;
+  delivered: boolean;
+  httpStatus?: number;
+  error?: string;
 }
 
 const DEFAULT_CLUSTER_GAP_MS = 5 * 60 * 1000;

@@ -73,6 +73,7 @@ import {
   formatTz8Second,
   isMorning9Am,
   isOpenFill,
+  type NotificationDeliveryResult,
 } from '../engine/dailyReport';
 import type {
   CopyAuditLogsResponse,
@@ -342,6 +343,7 @@ export class HyperliquidCopyEngine {
   private wsConnecting = false;
   private lastWsReconnectAttemptMs = 0;
   private isGeneratingDailyReport = false;
+  private dailyReportInFlight: Promise<DailyReportData> | null = null;
   private tradeLockTail: Promise<void> = Promise.resolve();
   private tradeLockHeld = false;
   private statePersistenceFailed = false;
@@ -679,52 +681,147 @@ export class HyperliquidCopyEngine {
   }
 
   public hasNotifyConfigured(): boolean {
-    return Boolean((this.tgBotToken && this.tgChatId) || this.notifyWebhookUrl);
+    return Boolean(
+      (this.tgBotToken && this.tgChatId) ||
+        (this.notifyWebhookUrl && isSafeWebhookUrl(this.notifyWebhookUrl))
+    );
   }
 
-  private async sendPhoneNotify(text: string, cooldownKey?: string, cooldownSec = 60): Promise<void> {
-    if (!this.hasNotifyConfigured()) return;
+  private async deliverNotification(
+    url: string,
+    init: RequestInit | undefined,
+    channel: 'telegram' | 'webhook',
+    label: string
+  ): Promise<NotificationDeliveryResult> {
+    try {
+      const resp = await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(10000),
+      });
+      const rawText = await resp.text().catch(() => '');
+      let body: any = null;
+      try {
+        body = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        body = null;
+      }
+      let providerError = '';
+      if (body && typeof body === 'object') {
+        if (body.ok === false) providerError = String(body.description ?? body.message ?? 'provider returned ok=false');
+        const code = body.errcode ?? body.code ?? body.StatusCode;
+        if (!providerError && code !== undefined && code !== null) {
+          const numericCode = Number(code);
+          if (Number.isFinite(numericCode) && numericCode !== 0 && numericCode !== 200) {
+            providerError = `provider code ${code}: ${String(body.errmsg ?? body.msg ?? body.message ?? '')}`;
+          }
+        }
+      }
+      if (!resp.ok) {
+        return {
+          channel,
+          configured: true,
+          delivered: false,
+          httpStatus: resp.status,
+          error: `${label}: HTTP ${resp.status}${providerError ? ` (${providerError})` : ''}`,
+        };
+      }
+      if (providerError) {
+        return { channel, configured: true, delivered: false, httpStatus: resp.status, error: `${label}: ${providerError}` };
+      }
+      return { channel, configured: true, delivered: true, httpStatus: resp.status };
+    } catch (e) {
+      return {
+        channel,
+        configured: true,
+        delivered: false,
+        error: `${label}: ${e instanceof Error ? e.message : String(e)}`,
+      };
+    }
+  }
+
+  /**
+   * Attempts each configured channel and reports the actual delivery result.
+   * Never throws: callers decide whether failure must pause/alert or just log.
+   */
+  private async sendPhoneNotify(
+    text: string,
+    cooldownKey?: string,
+    cooldownSec = 60
+  ): Promise<NotificationDeliveryResult[]> {
+    const results: NotificationDeliveryResult[] = [];
+    const tgConfigured = Boolean(this.tgBotToken && this.tgChatId);
+    const webhookConfigured = Boolean(this.notifyWebhookUrl && isSafeWebhookUrl(this.notifyWebhookUrl));
+    if (!tgConfigured && !webhookConfigured) return results;
     if (cooldownKey) {
       const nowS = Date.now() / 1000;
       const last = this.notifyCooldown.get(cooldownKey) ?? 0;
-      if (nowS - last < cooldownSec) return;
-      this.notifyCooldown.set(cooldownKey, nowS);
+      if (nowS - last < cooldownSec) return results;
     }
 
-    try {
-      if (this.tgBotToken && this.tgChatId) {
-        await fetch(`https://api.telegram.org/bot${this.tgBotToken}/sendMessage`, {
+    if (tgConfigured) {
+      const rawToken = this.tgBotToken;
+      const label = 'Telegram';
+      // Redact the Bot Token from any error surfaced to the UI or logs.
+      const safeLabel = `Telegram`;
+      const result = await this.deliverNotification(
+        `https://api.telegram.org/bot${rawToken}/sendMessage`,
+        {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ chat_id: this.tgChatId, text }),
-          signal: AbortSignal.timeout(10000),
-        });
-      }
-      if (this.notifyWebhookUrl && isSafeWebhookUrl(this.notifyWebhookUrl)) {
-        const wh = this.notifyWebhookUrl.trim();
-        const whLow = wh.toLowerCase();
-        if (whLow.includes('api.day.app')) {
-          const url = buildBarkNotifyUrl(wh, 'HL跟单提醒', text);
-          await fetch(url, { signal: AbortSignal.timeout(10000) });
-        } else if (whLow.includes('dingtalk') || whLow.includes('qyapi.weixin.qq.com')) {
-          await fetch(wh, {
+        },
+        'telegram',
+        label
+      );
+      results.push(
+        result.error
+          ? { ...result, error: result.error.replaceAll(rawToken, '<redacted>').replace(label, safeLabel) }
+          : result
+      );
+    }
+
+    if (webhookConfigured) {
+      const wh = this.notifyWebhookUrl.trim();
+      const whLow = wh.toLowerCase();
+      let result: NotificationDeliveryResult;
+      if (whLow.includes('api.day.app')) {
+        result = await this.deliverNotification(
+          buildBarkNotifyUrl(wh, 'HL跟单提醒', text),
+          undefined,
+          'webhook',
+          'Bark'
+        );
+      } else if (whLow.includes('dingtalk') || whLow.includes('qyapi.weixin.qq.com')) {
+        result = await this.deliverNotification(
+          wh,
+          {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ msgtype: 'text', text: { content: text } }),
-            signal: AbortSignal.timeout(10000),
-          });
-        } else {
-          await fetch(wh, {
+          },
+          'webhook',
+          '钉钉/企业微信'
+        );
+      } else {
+        result = await this.deliverNotification(
+          wh,
+          {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ msg_type: 'text', content: { text } }),
-            signal: AbortSignal.timeout(10000),
-          });
-        }
+          },
+          'webhook',
+          'Webhook'
+        );
       }
-    } catch {
-      // swallow outbound notification failure
+      results.push(result);
     }
+
+    if (cooldownKey) {
+      const allConfiguredDelivered = results.length > 0 && results.every((r) => r.delivered);
+      if (allConfiguredDelivered) this.notifyCooldown.set(cooldownKey, Date.now() / 1000);
+    }
+    return results;
   }
 
   private loadState(): void {
@@ -3520,13 +3617,26 @@ export class HyperliquidCopyEngine {
       notifyEnabled: this.hasNotifyConfigured(),
       notifyChannels: {
         telegram: Boolean(this.tgBotToken && this.tgChatId),
-        webhook: Boolean(this.notifyWebhookUrl),
+        webhook: Boolean(this.notifyWebhookUrl && isSafeWebhookUrl(this.notifyWebhookUrl)),
       },
       hasMasterAddress: Boolean(this.masterAddress),
     };
   }
 
   public async generateAndSendDailyReport(manualTrigger = false): Promise<DailyReportData> {
+    if (this.dailyReportInFlight) {
+      if (manualTrigger) throw new Error('早报正在生成中，请稍后重试');
+      return this.dailyReportInFlight;
+    }
+    let task: Promise<DailyReportData>;
+    task = this.generateAndSendDailyReportLocked(manualTrigger).finally(() => {
+      if (this.dailyReportInFlight === task) this.dailyReportInFlight = null;
+    });
+    this.dailyReportInFlight = task;
+    return task;
+  }
+
+  private async generateAndSendDailyReportLocked(manualTrigger = false): Promise<DailyReportData> {
     const now = new Date();
     const nowMs = now.getTime();
     const { datePart } = isMorning9Am(now, 'Asia/Shanghai');
@@ -3619,7 +3729,8 @@ export class HyperliquidCopyEngine {
     });
 
     const hasTg = Boolean(this.tgBotToken && this.tgChatId);
-    const hasWebhook = Boolean(this.notifyWebhookUrl);
+    const hasWebhook = Boolean(this.notifyWebhookUrl && isSafeWebhookUrl(this.notifyWebhookUrl));
+    const attemptedDelivery = hasTg || hasWebhook;
 
     const report: DailyReportData = {
       id: manualTrigger ? `manual-${nowMs}` : `daily-${datePart}`,
@@ -3640,22 +3751,28 @@ export class HyperliquidCopyEngine {
       leaders: leaderItems,
       stats24h,
       diagnosticConclusion,
-      notifiedChannels: {
-        telegram: hasTg,
-        webhook: hasWebhook,
-        message:
-          hasTg || hasWebhook
-            ? '已推送至配置的外部通知通道，并存档至运行日志早报页'
-            : '已生成并存档至“运行日志 -> 每日早报”；未配置 Telegram/Webhook 外部推送',
-      },
     };
 
-    this.auditStore.saveDailyReport(report);
-
     const text = formatDailyReportText(report);
-    if (hasTg || hasWebhook) {
-      await this.sendPhoneNotify(text);
-    }
+    const deliveries = attemptedDelivery ? await this.sendPhoneNotify(text) : [];
+    const deliveredLabels = deliveries
+      .filter((r) => r.delivered)
+      .map((r) => (r.channel === 'telegram' ? 'Telegram' : 'Webhook'));
+    const failedDeliveries = deliveries.filter((r) => !r.delivered);
+    const deliveredAll = attemptedDelivery && deliveries.length > 0 && failedDeliveries.length === 0;
+    report.notifiedChannels = {
+      telegram: deliveries.some((r) => r.channel === 'telegram' && r.delivered),
+      webhook: deliveries.some((r) => r.channel === 'webhook' && r.delivered),
+      attempted: attemptedDelivery,
+      delivered: deliveredAll,
+      results: deliveries,
+      message: !attemptedDelivery
+        ? '已生成并存档至“运行日志 -> 每日早报”；未配置 Telegram/Webhook 外部推送'
+        : deliveredAll
+          ? `已成功推送至外部通知通道（${deliveredLabels.join(' / ')}），并存档至运行日志早报页`
+          : `外部通知发送未完全成功${deliveredLabels.length > 0 ? `（已成功：${deliveredLabels.join(' / ')}）` : ''}: ${failedDeliveries.map((r) => r.error || r.channel).join('; ')}；报告已存档`,
+    };
+    this.auditStore.saveDailyReport(report);
 
     if (!manualTrigger) {
       this.state.lastHeartbeatDate = datePart;
@@ -3664,7 +3781,11 @@ export class HyperliquidCopyEngine {
 
     this.logMsg(
       `[${manualTrigger ? '手动早报' : '每日09:00早报'}] ${datePart} | 24h巨鲸成交${totalLeaderFills24h}笔(开仓${totalLeaderOpens24h}) | 我方成交${stats24h.executedCopiesCount}次 | ${
-        hasTg || hasWebhook ? '已推送通知并存档' : '已存档(未配置外部通知)'
+        !attemptedDelivery
+          ? '已存档(未配置外部通知)'
+          : deliveredAll
+            ? `已推送通知(${deliveredLabels.join('/')})并存档`
+            : `通知发送失败/部分失败(${failedDeliveries.map((r) => r.channel).join('/')})，报告已存档`
       }`
     );
 
@@ -4006,59 +4127,16 @@ export class HyperliquidCopyEngine {
       this.dryRun ? '模拟演习 DRY_RUN' : '实盘交易 LIVE'
     }\n风控保险丝: 全部正常`;
 
-    const results: string[] = [];
-
-    if (this.tgBotToken && this.tgChatId) {
-      try {
-        const resp = await fetch(`https://api.telegram.org/bot${this.tgBotToken}/sendMessage`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ chat_id: this.tgChatId, text }),
-          signal: AbortSignal.timeout(10000),
-        });
-        const data = (await resp.json()) as { ok?: boolean; description?: string };
-        if (!resp.ok || !data.ok) {
-          throw new Error(`Telegram API 响应错误: ${data.description || resp.statusText}`);
-        }
-        results.push('Telegram 发送成功');
-      } catch (e) {
-        throw new Error(`Telegram 推送失败: ${e instanceof Error ? e.message : String(e)}`);
-      }
+    const deliveries = await this.sendPhoneNotify(text);
+    const failures = deliveries.filter((r) => !r.delivered);
+    const successes = deliveries.filter((r) => r.delivered);
+    if (failures.length > 0 || successes.length === 0) {
+      const failureText = failures.map((r) => r.error || `${r.channel} 发送失败`).join(' / ');
+      throw new Error(`推送失败: ${failureText || '没有可用通知通道'}`);
     }
-
-    if (this.notifyWebhookUrl && isSafeWebhookUrl(this.notifyWebhookUrl)) {
-      try {
-        const wh = this.notifyWebhookUrl.trim();
-        const whLow = wh.toLowerCase();
-        if (whLow.includes('api.day.app')) {
-          const url = buildBarkNotifyUrl(wh, 'HL跟单提醒', text);
-          const r = await fetch(url, { signal: AbortSignal.timeout(10000) });
-          if (!r.ok) throw new Error(`Bark 返回状态码 ${r.status}`);
-        } else if (whLow.includes('dingtalk') || whLow.includes('qyapi.weixin.qq.com')) {
-          const r = await fetch(wh, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ msgtype: 'text', text: { content: text } }),
-            signal: AbortSignal.timeout(10000),
-          });
-          if (!r.ok) throw new Error(`钉钉/企业微信返回状态码 ${r.status}`);
-        } else {
-          const r = await fetch(wh, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ msg_type: 'text', content: { text } }),
-            signal: AbortSignal.timeout(10000),
-          });
-          if (!r.ok) throw new Error(`Webhook 返回状态码 ${r.status}`);
-        }
-        results.push('Webhook 发送成功');
-      } catch (e) {
-        throw new Error(`Webhook 推送失败: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    }
-
-    this.logMsg(`[手动测试] 推送测试成功: ${results.join(' / ')}`);
-    return { ok: true, message: results.join(' / '), channel: results.join(', ') };
+    const labels = successes.map((r) => `${r.channel === 'telegram' ? 'Telegram' : 'Webhook'} 发送成功`);
+    this.logMsg(`[手动测试] 推送测试成功: ${labels.join(' / ')}`);
+    return { ok: true, message: labels.join(' / '), channel: labels.join(', ') };
   }
 
   public getStatusSnapshot() {
@@ -4131,7 +4209,7 @@ export class HyperliquidCopyEngine {
       notifyEnabled: this.hasNotifyConfigured(),
       notifyChannels: {
         telegram: Boolean(this.tgBotToken && this.tgChatId),
-        webhook: Boolean(this.notifyWebhookUrl),
+      webhook: Boolean(this.notifyWebhookUrl && isSafeWebhookUrl(this.notifyWebhookUrl)),
       },
       lastRestPollTime: lastRestPollStr,
       engineHeartbeat: '正常运行 (1.5~4s 滑动批处理 / 12s 巡检)',
