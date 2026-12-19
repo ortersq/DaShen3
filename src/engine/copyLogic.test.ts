@@ -15,6 +15,7 @@ import {
   compute24hNetInflow,
   computeSafeLeaderRatio,
   determineAutoWeights,
+  findLedgerReconciliationDifferences,
   floorSize,
   getWithdrawalMilestoneState,
   isTradablePerpCoin,
@@ -440,6 +441,29 @@ test('shouldRetryOrphanClose retries failed reversals only for the full close le
   assert.equal(
     shouldRetryOrphanClose({ curV: 1, pendingDelta: 0.5, leaderPosition: 0 }),
     false
+  );
+});
+
+test('findLedgerReconciliationDifferences detects both missing and ghost positions', () => {
+  assert.deepEqual(
+    findLedgerReconciliationDifferences({
+      virtualByCoin: { BTC: 0.5, ETH: -2, SOL: 10 },
+      onchainByCoin: { BTC: 0.5, ETH: -1.25, DOGE: 100 },
+    }),
+    [
+      { coin: 'DOGE', virtualSize: 0, onchainSize: 100, difference: -100 },
+      { coin: 'ETH', virtualSize: -2, onchainSize: -1.25, difference: -0.75 },
+      { coin: 'SOL', virtualSize: 10, onchainSize: 0, difference: 10 },
+    ]
+  );
+
+  // Exact matches and sub-tolerance rounding noise do not trigger the guard.
+  assert.deepEqual(
+    findLedgerReconciliationDifferences({
+      virtualByCoin: { BTC: 0.123456789, ETH: -2 },
+      onchainByCoin: { BTC: 0.123456789, ETH: -2.000000001 },
+    }),
+    []
   );
 });
 

@@ -849,6 +849,43 @@ export function shouldRetryOrphanClose(params: {
   return leaderFlat || (leaderReversed && targetsFullClose);
 }
 
+export interface LedgerReconciliationDifference {
+  coin: string;
+  virtualSize: number;
+  onchainSize: number;
+  difference: number;
+}
+
+/**
+ * Compare the sum of per-leader virtual positions with the real master
+ * account's signed positions. A non-empty result means the engine must not
+ * silently keep opening risk on top of a ledger/account mismatch.
+ */
+export function findLedgerReconciliationDifferences(params: {
+  virtualByCoin: Record<string, number>;
+  onchainByCoin: Record<string, number>;
+  tolerance?: number;
+}): LedgerReconciliationDifference[] {
+  const tolerance = params.tolerance ?? 1e-5;
+  const coins = new Set([
+    ...Object.keys(params.virtualByCoin),
+    ...Object.keys(params.onchainByCoin),
+  ]);
+  const out: LedgerReconciliationDifference[] = [];
+
+  for (const coin of coins) {
+    const rawVirtual = Number(params.virtualByCoin[coin] ?? 0);
+    const rawOnchain = Number(params.onchainByCoin[coin] ?? 0);
+    const virtualSize = Number.isFinite(rawVirtual) ? rawVirtual : 0;
+    const onchainSize = Number.isFinite(rawOnchain) ? rawOnchain : 0;
+    const difference = Number((virtualSize - onchainSize).toFixed(8));
+    if (Math.abs(difference) > tolerance) {
+      out.push({ coin, virtualSize, onchainSize, difference });
+    }
+  }
+  return out.sort((a, b) => a.coin.localeCompare(b.coin));
+}
+
 export function checkAndRecordOpenWave(params: {
   coin: string;
   nowSec: number;

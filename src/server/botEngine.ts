@@ -21,6 +21,7 @@ import {
   compute24hNetInflow,
   computeSafeLeaderRatio,
   determineAutoWeights,
+  findLedgerReconciliationDifferences,
   floorSize,
   getDefaultLeadersList,
   isTradablePerpCoin,
@@ -3035,28 +3036,37 @@ export class HyperliquidCopyEngine {
 
   private reconcileOnStartup(): void {
     if (this.dryRun || this.getKeyMode() === 'unconfigured') return;
-    const onchainMap = new Map<string, number>();
+    const onchainByCoin: Record<string, number> = {};
     for (const p of this.accountSnapshot.positions) {
-      onchainMap.set(p.coin, p.szi);
+      onchainByCoin[p.coin] = p.szi;
     }
-    const allCoins = new Set<string>(onchainMap.keys());
+    const virtualByCoin: Record<string, number> = {};
     for (const a of this.getAllTrackedAddresses()) {
-      for (const c of Object.keys(this.state.virtualPos[a] ?? {})) {
-        allCoins.add(c);
+      for (const [coin, size] of Object.entries(this.state.virtualPos[a] ?? {})) {
+        virtualByCoin[coin] = (virtualByCoin[coin] ?? 0) + size;
       }
     }
-    for (const c of Array.from(allCoins).sort()) {
-      const vSum = this.getAllTrackedAddresses().reduce(
-        (acc, a) => acc + (this.state.virtualPos[a]?.[c] ?? 0),
-        0
+    const differences = findLedgerReconciliationDifferences({
+      virtualByCoin,
+      onchainByCoin,
+      tolerance: 1e-5,
+    });
+    if (differences.length === 0) return;
+
+    for (const d of differences) {
+      this.logMsg(
+        `[启动对账差异] ${d.coin}: 本地账本=${d.virtualSize.toFixed(6)} vs 链上真实=${d.onchainSize.toFixed(6)}`
       );
-      const oc = onchainMap.get(c) ?? 0;
-      if (Math.abs(vSum - oc) > 1e-5) {
-        this.logMsg(
-          `[启动对账差异] ${c}: 本地账本=${vSum.toFixed(6)} vs 链上真实=${oc.toFixed(6)}`
-        );
-      }
     }
+    // Fail closed: a mismatch means the virtual ledger cannot be trusted for
+    // sizing new risk. Closing/reduce-only flows remain available, and an
+    // operator must explicitly resume new opens after investigating.
+    this.state.globalManualPause = true;
+    this.state.globalPauseReason = `启动对账发现 ${differences.length} 个币种账实不一致，已暂停新开仓`;
+    this.saveState();
+    this.logMsg(
+      `[对账保护] ${this.state.globalPauseReason}；请核对真实持仓与 copy_state 后再手动恢复`
+    );
   }
 
   public toggleLeaderPause(address: string): void {
