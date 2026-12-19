@@ -3287,13 +3287,18 @@ export class HyperliquidCopyEngine {
     // restarting or offline during that hour, the report was silently skipped
     // for the entire day. Allow a one-time catch-up any time after 09:00.
     if (hour < 9) return;
-    if (this.state.lastHeartbeatDate === datePart) return;
     const alreadySavedToday = this.auditStore
       .getDailyReports()
       .some((r) => r.id === `daily-${datePart}`);
     if (alreadySavedToday) {
-      this.state.lastHeartbeatDate = datePart;
+      if (this.state.lastHeartbeatDate !== datePart) {
+        this.state.lastHeartbeatDate = datePart;
+        this.saveState();
+      }
       return;
+    }
+    if (this.state.lastHeartbeatDate === datePart) {
+      this.logMsg('[每日早报恢复] 状态标记显示今日已发送，但报告存档不存在，重新生成');
     }
 
     this.isGeneratingDailyReport = true;

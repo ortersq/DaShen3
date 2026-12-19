@@ -604,12 +604,17 @@ test('engine simulation: missed 09:00 report window is caught up later the same 
   const h = createHarness();
   try {
     let generated = 0;
+    let savedReports: any[] = [];
     h.e.generateAndSendDailyReport = async () => {
       generated += 1;
       h.e.state.lastHeartbeatDate = '2026-12-19';
+      savedReports = [{ id: 'daily-2026-12-19' }];
       return {};
     };
-    h.e.auditStore.getDailyReports = () => [];
+    h.e.auditStore.getDailyReports = () => savedReports;
+    // Simulate a stale marker left by an earlier failed save: the archive is
+    // empty, so catch-up must still regenerate instead of trusting the marker.
+    h.e.state.lastHeartbeatDate = '2026-12-19';
 
     await h.e.checkDailyHeartbeat(new Date('2026-12-19T08:30:00+08:00'));
     assert.equal(generated, 0);
