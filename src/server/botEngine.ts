@@ -14,6 +14,7 @@ import WebSocket from 'ws';
 import {
   ENGINE_CONSTANTS,
   aggregateBatchFills,
+  applyFullCloseFillToLedger,
   buildBarkNotifyUrl,
   checkAndRecordOpenWave,
   compute24hNetInflow,
@@ -2069,8 +2070,20 @@ export class HyperliquidCopyEngine {
                   !this.dryRun && postOnchainSz !== null && Math.abs(postOnchainSz) < 1e-8;
 
                 if (execRes.filledSz > 0 || onchainAlreadyZero) {
-                  delete this.state.virtualPos[leader][coin];
-                  delete this.state.pendingDelta[leader][coin];
+                  const ledgerUpdate = applyFullCloseFillToLedger({
+                    curV,
+                    filledSz: execRes.filledSz,
+                  });
+                  const nextVirtualPos = onchainAlreadyZero ? 0 : ledgerUpdate.nextVirtualPos;
+                  const nextPendingDelta = onchainAlreadyZero ? 0 : ledgerUpdate.pendingCloseDelta;
+                  const fullyClosed = nextVirtualPos === 0;
+                  if (fullyClosed) {
+                    delete this.state.virtualPos[leader][coin];
+                    delete this.state.pendingDelta[leader][coin];
+                  } else {
+                    this.state.virtualPos[leader][coin] = nextVirtualPos;
+                    this.state.pendingDelta[leader][coin] = nextPendingDelta;
+                  }
                   this.recordCopyAudit({
                     leaderAddress: leader,
                     leaderName: leaderLabel,
@@ -2079,10 +2092,10 @@ export class HyperliquidCopyEngine {
                     outcome: execRes.filledSz > 0 ? execRes.outcome : 'SKIPPED_FLAT',
                     fills: extFills,
                     curVirtualPos: curV,
-                    afterVirtualPos: 0,
+                    afterVirtualPos: nextVirtualPos,
                     pendBefore: pend,
                     cleanedPend: agg.cleanedPend,
-                    pendAfter: 0,
+                    pendAfter: nextPendingDelta,
                     batchOpenDelta: agg.batchOpenDelta,
                     batchCloseDelta: agg.batchCloseDelta,
                     totalNewDelta: agg.totalNewDelta,
@@ -2092,7 +2105,9 @@ export class HyperliquidCopyEngine {
                     totalVirtualPosBefore: totalV,
                     canReduce: plan.canReduce,
                     mySide: isBuy ? 'B' : 'A',
-                    myActionLabel: actionLabel,
+                    myActionLabel: fullyClosed
+                      ? actionLabel
+                      : `${actionLabel}(部分成交待补平)`,
                     myMidPx: execRes.midPx,
                     myLimitPx: execRes.limitPx,
                     myAvgPx: execRes.avgPx,
@@ -2100,9 +2115,11 @@ export class HyperliquidCopyEngine {
                     myOid: execRes.oid,
                     orderRttMs: execRes.orderRttMs,
                     reason:
-                      execRes.filledSz > 0
-                        ? `大神清仓触发全平 (${execRes.statusLabel})`
-                        : '下单未成交但复核链上持仓已为0，已清理虚拟账本',
+                      onchainAlreadyZero
+                        ? '下单未成交但复核链上持仓已为0，已清理虚拟账本'
+                        : fullyClosed
+                          ? `大神清仓触发全平 (${execRes.statusLabel})`
+                          : `大神清仓触发全平仅成交 ${execRes.filledSz}/${plan.closeSz}，剩余 ${nextVirtualPos} 已保留并排队补平`,
                   });
                   this.markFillsProcessed(leader, fills);
                   this.saveState();
@@ -2606,8 +2623,20 @@ export class HyperliquidCopyEngine {
           const execRes = await this.executeTrade(coin, isBuy, plan.closeSz, midPx, plan.canReduce);
           if (this.stateEpoch !== retryEpoch) return;
           if (execRes.filledSz > 0) {
-            delete this.state.virtualPos[leader][coin];
-            delete this.state.pendingDelta[leader][coin];
+            const ledgerUpdate = applyFullCloseFillToLedger({
+              curV,
+              filledSz: execRes.filledSz,
+            });
+            const nextVirtualPos = ledgerUpdate.nextVirtualPos;
+            const nextPendingDelta = ledgerUpdate.pendingCloseDelta;
+            const fullyClosed = ledgerUpdate.fullyClosed;
+            if (fullyClosed) {
+              delete this.state.virtualPos[leader][coin];
+              delete this.state.pendingDelta[leader][coin];
+            } else {
+              this.state.virtualPos[leader][coin] = nextVirtualPos;
+              this.state.pendingDelta[leader][coin] = nextPendingDelta;
+            }
             dirty = true;
             didRetryTrade = true;
             this.recordCopyAudit({
@@ -2618,24 +2647,30 @@ export class HyperliquidCopyEngine {
               outcome: execRes.outcome,
               fills: [],
               curVirtualPos: curV,
-              afterVirtualPos: 0,
+              afterVirtualPos: nextVirtualPos,
               pendBefore: pend,
               cleanedPend: pend,
-              pendAfter: 0,
+              pendAfter: nextPendingDelta,
               targetScaledSz: Math.abs(curV),
               flooredExecSz: plan.closeSz,
               targetNotionalUsd: plan.closeSz * midPx,
               totalVirtualPosBefore: totalV,
               canReduce: plan.canReduce,
               mySide: isBuy ? 'B' : 'A',
-              myActionLabel: isBuy ? '自动补平空单' : '自动补平多单',
+              myActionLabel: fullyClosed
+                ? isBuy
+                  ? '自动补平空单'
+                  : '自动补平多单'
+                : '自动补平部分成交待重试',
               myMidPx: execRes.midPx,
               myLimitPx: execRes.limitPx,
               myAvgPx: execRes.avgPx,
               myFilledSz: execRes.filledSz,
               myOid: execRes.oid,
               orderRttMs: execRes.orderRttMs,
-              reason: `大神链上已清仓，12s 巡检自动补平残留 (${execRes.statusLabel})`,
+              reason: fullyClosed
+                ? `大神链上已清仓，12s 巡检自动补平残留 (${execRes.statusLabel})`
+                : `大神链上已清仓，自动补平仅成交 ${execRes.filledSz}/${plan.closeSz}，剩余 ${nextVirtualPos} 等待下次巡检`,
             });
           } else {
             this.recordCopyAudit({
@@ -3902,6 +3937,5 @@ export class HyperliquidCopyEngine {
     return full || this.recentLogs.join('\n');
   }
 }
-
 
 

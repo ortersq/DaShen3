@@ -742,6 +742,50 @@ export function planFullCloseOnLeaderFlat(params: {
   };
 }
 
+export interface FullCloseFillLedgerUpdate {
+  nextVirtualPos: number;
+  pendingCloseDelta: number;
+  fullyClosed: boolean;
+}
+
+/**
+ * Apply an actual full-close fill to one leader's signed virtual position.
+ *
+ * `filledSz` is the unsigned quantity reported by the exchange. A full-close
+ * order can fill only partially (especially an IOC order), so the caller must
+ * never clear the whole virtual position merely because filledSz > 0. Any
+ * residual stays on the original side and queues an opposite-signed delta for
+ * the orphan-close retry loop.
+ */
+export function applyFullCloseFillToLedger(params: {
+  curV: number;
+  filledSz: number;
+  epsilon?: number;
+}): FullCloseFillLedgerUpdate {
+  const epsilon = params.epsilon ?? 1e-8;
+  if (!Number.isFinite(params.curV) || Math.abs(params.curV) <= epsilon) {
+    return { nextVirtualPos: 0, pendingCloseDelta: 0, fullyClosed: true };
+  }
+
+  const side = Math.sign(params.curV);
+  const filled = Number.isFinite(params.filledSz) ? Math.max(0, params.filledSz) : 0;
+  let next = params.curV - side * filled;
+
+  // An overfill must not silently flip this leader's book in the full-close
+  // path; any opposite-side exposure needs a separate, explicit open flow.
+  if (!Number.isFinite(next) || Math.abs(next) <= epsilon || Math.sign(next) !== side) {
+    next = 0;
+  }
+  next = Number(next.toFixed(8));
+  const pendingCloseDelta = next === 0 ? 0 : Number((-next).toFixed(8));
+
+  return {
+    nextVirtualPos: next,
+    pendingCloseDelta,
+    fullyClosed: next === 0,
+  };
+}
+
 export function checkAndRecordOpenWave(params: {
   coin: string;
   nowSec: number;

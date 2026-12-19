@@ -8,6 +8,7 @@ import {
   ENGINE_CONSTANTS,
   L15_ADDR,
   aggregateBatchFills,
+  applyFullCloseFillToLedger,
   buildBarkNotifyUrl,
   checkAndRecordOpenWave,
   compute24hNetInflow,
@@ -300,6 +301,48 @@ test('planFullCloseOnLeaderFlat prevents ghost virtualPos on zero on-chain and p
   assert.equal(partialOnchain.canReduce, true);
 });
 
+test('applyFullCloseFillToLedger preserves residual after a partial full-close fill', () => {
+  // Long 1.0, only 0.4 filled -> keep +0.6 and queue -0.6 to close it later.
+  const longPartial = applyFullCloseFillToLedger({ curV: 1.0, filledSz: 0.4 });
+  assert.deepEqual(longPartial, {
+    nextVirtualPos: 0.6,
+    pendingCloseDelta: -0.6,
+    fullyClosed: false,
+  });
+
+  // Short -1.0, only 0.4 bought back -> keep -0.6 and queue +0.6 to buy back later.
+  const shortPartial = applyFullCloseFillToLedger({ curV: -1.0, filledSz: 0.4 });
+  assert.deepEqual(shortPartial, {
+    nextVirtualPos: -0.6,
+    pendingCloseDelta: 0.6,
+    fullyClosed: false,
+  });
+
+  // Exact fill clears the book and the pending delta.
+  assert.deepEqual(applyFullCloseFillToLedger({ curV: 1.0, filledSz: 1.0 }), {
+    nextVirtualPos: 0,
+    pendingCloseDelta: 0,
+    fullyClosed: true,
+  });
+
+  // Zero fill keeps the whole position pending for the orphan-close retry loop.
+  assert.deepEqual(applyFullCloseFillToLedger({ curV: -0.25, filledSz: 0 }), {
+    nextVirtualPos: -0.25,
+    pendingCloseDelta: 0.25,
+    fullyClosed: false,
+  });
+
+  // An overfill cannot flip this book to the opposite side in the full-close path.
+  assert.deepEqual(applyFullCloseFillToLedger({ curV: 0.3, filledSz: 0.5 }), {
+    nextVirtualPos: 0,
+    pendingCloseDelta: 0,
+    fullyClosed: true,
+  });
+
+  // Dust remaining within epsilon is normalized to flat.
+  assert.equal(applyFullCloseFillToLedger({ curV: 0.1, filledSz: 0.099999999 }).fullyClosed, true);
+});
+
 test('checkAndRecordOpenWave allows full 15 waves and trips only on 16th without mutating lastCoinWave', () => {
   let timestamps: number[] = [];
   let lastCoinWave: Record<string, number> = {};
@@ -428,4 +471,3 @@ test('determineAutoWeights manual mode honors custom leaders/ratios and sets onl
   assert.ok(res.autoModeDesc.includes('猎手甲 60%'));
   assert.ok(res.autoModeDesc.includes('猎手乙 40%'));
 });
-
