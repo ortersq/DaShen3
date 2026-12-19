@@ -328,6 +328,8 @@ export class HyperliquidCopyEngine {
   private wsConnecting = false;
   private lastWsReconnectAttemptMs = 0;
   private isGeneratingDailyReport = false;
+  private tradeLockTail: Promise<void> = Promise.resolve();
+  private tradeLockHeld = false;
   private started = false;
   private readonly workDir: string;
   private readonly fillsStore: LeaderFillsStore;
@@ -870,6 +872,19 @@ export class HyperliquidCopyEngine {
     agentPrivateKey?: string;
     clear?: boolean;
   }): Promise<{ keyMode: KeyMode; message: string }> {
+    const releaseTradeLock = await this.acquireTradeLock();
+    try {
+      return await this.configureWalletLocked(params);
+    } finally {
+      releaseTradeLock();
+    }
+  }
+
+  private async configureWalletLocked(params: {
+    masterAddress?: string;
+    agentPrivateKey?: string;
+    clear?: boolean;
+  }): Promise<{ keyMode: KeyMode; message: string }> {
     this.stateEpoch += 1;
     this.resetTransientBuffers();
     this.leverageSetCoins.clear();
@@ -943,6 +958,21 @@ export class HyperliquidCopyEngine {
   }
 
   public async updateSettings(params: {
+    dryRun?: boolean;
+    followXyz?: boolean;
+    notifyWebhookUrl?: string;
+    tgBotToken?: string;
+    tgChatId?: string;
+  }): Promise<void> {
+    const releaseTradeLock = await this.acquireTradeLock();
+    try {
+      await this.updateSettingsLocked(params);
+    } finally {
+      releaseTradeLock();
+    }
+  }
+
+  private async updateSettingsLocked(params: {
     dryRun?: boolean;
     followXyz?: boolean;
     notifyWebhookUrl?: string;
@@ -1083,6 +1113,29 @@ export class HyperliquidCopyEngine {
       void this.checkDailyHeartbeat();
       void this.reconcileLiveLedgerNow('持续对账');
     }, 60000);
+  }
+
+  /**
+   * Serializes every operation that can submit orders or replace the trading
+   * ledger. Periodic flushes, orphan retries, wallet/mode switches, leader
+   * reconfiguration and emergency close must never interleave mid-order.
+   */
+  private async acquireTradeLock(): Promise<() => void> {
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const previous = this.tradeLockTail;
+    this.tradeLockTail = previous.then(() => gate);
+    await previous;
+    this.tradeLockHeld = true;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.tradeLockHeld = false;
+      releaseGate();
+    };
   }
 
   public stop(): void {
@@ -1309,6 +1362,15 @@ export class HyperliquidCopyEngine {
   }
 
   public async updateLeaders(inputs: ManualLeaderInput[]): Promise<void> {
+    const releaseTradeLock = await this.acquireTradeLock();
+    try {
+      await this.updateLeadersLocked(inputs);
+    } finally {
+      releaseTradeLock();
+    }
+  }
+
+  private async updateLeadersLocked(inputs: ManualLeaderInput[]): Promise<void> {
     const { leadersMap, leaderOrder } = normalizeLeaderConfigs(inputs, this.leadersMap);
     const weightsChanged =
       leaderOrder.length !== this.leaderOrder.length ||
@@ -2119,6 +2181,16 @@ export class HyperliquidCopyEngine {
   }
 
   private async flushBatchBuffer(): Promise<void> {
+    if (this.fillBuffer.size === 0 || !this.masterAddress) return;
+    const releaseTradeLock = await this.acquireTradeLock();
+    try {
+      await this.flushBatchBufferLocked();
+    } finally {
+      releaseTradeLock();
+    }
+  }
+
+  private async flushBatchBufferLocked(): Promise<void> {
     if (this.isFlushing || this.fillBuffer.size === 0 || !this.masterAddress) return;
     if (this.state.globalPauseReason.includes('订单结果未知')) return;
     const nowS = Date.now() / 1000;
@@ -2913,6 +2985,16 @@ export class HyperliquidCopyEngine {
   }
 
   private async retryOrphanPendingCloses(): Promise<void> {
+    if (!this.masterAddress) return;
+    const releaseTradeLock = await this.acquireTradeLock();
+    try {
+      await this.retryOrphanPendingClosesLocked();
+    } finally {
+      releaseTradeLock();
+    }
+  }
+
+  private async retryOrphanPendingClosesLocked(): Promise<void> {
     if (this.isFlushing || !this.masterAddress) return;
     if (this.getKeyMode() !== 'full' && !this.dryRun) return;
     if (this.state.globalPauseReason.includes('订单结果未知')) return;
@@ -3474,6 +3556,7 @@ export class HyperliquidCopyEngine {
       this.getKeyMode() !== 'full' ||
       this.isFlushing ||
       this.isPolling ||
+      this.tradeLockHeld ||
       this.isReconciling
     ) {
       return;
@@ -3484,7 +3567,7 @@ export class HyperliquidCopyEngine {
       await this.refreshMySnapshot(false);
       // A failed snapshot refresh may leave the old timestamp/value untouched;
       // never declare reconciliation clean from stale data.
-      if (this.accountSnapshot.updatedTs === beforeTs || this.isFlushing) return;
+      if (this.accountSnapshot.updatedTs === beforeTs || this.isFlushing || this.tradeLockHeld) return;
       if (!this.accountSnapshotComplete) return;
       const differences = this.collectReconciliationDifferences();
       if (differences.length === 0) {
@@ -3528,6 +3611,15 @@ export class HyperliquidCopyEngine {
   }
 
   public async emergencyCloseAll(): Promise<void> {
+    const releaseTradeLock = await this.acquireTradeLock();
+    try {
+      await this.emergencyCloseAllLocked();
+    } finally {
+      releaseTradeLock();
+    }
+  }
+
+  private async emergencyCloseAllLocked(): Promise<void> {
     if (!this.masterAddress) {
       throw new Error('未配置主钱包地址，无法执行全平操作');
     }
@@ -3549,12 +3641,6 @@ export class HyperliquidCopyEngine {
     this.fillBuffer.clear();
     this.bufferFirstArrival.clear();
     this.bufferLastArrival.clear();
-
-    // Wait briefly if a batch flush is mid-flight so state isn't overwritten asynchronously
-    const waitStart = Date.now();
-    while (this.isFlushing && Date.now() - waitStart < 5000) {
-      await new Promise((r) => setTimeout(r, 50));
-    }
 
     if (this.dryRun) {
       for (const a of this.getAllTrackedAddresses()) {

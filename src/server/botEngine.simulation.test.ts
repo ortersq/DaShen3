@@ -11,7 +11,7 @@ const LEADER = B_ADDR;
 const MASTER = '0x' + 'ab'.repeat(20);
 
 type OrderBehavior =
-  | { type: 'fill'; fraction?: number; avgPx?: number }
+  | { type: 'fill'; fraction?: number; avgPx?: number; gate?: Promise<void> }
   | { type: 'reject'; message?: string }
   | { type: 'throw_before' }
   | { type: 'throw_after'; fraction?: number; avgPx?: number };
@@ -163,6 +163,8 @@ class FakeMarket {
           cloid: order.c ? String(order.c) : undefined,
           behavior,
         });
+
+        if (behavior.type === 'fill' && behavior.gate) await behavior.gate;
 
         if (behavior.type === 'reject') {
           return {
@@ -935,6 +937,46 @@ test('engine simulation: emergency close refuses incomplete snapshots and clears
     assert.equal(h.market.masterPositions.get('BTC') ?? 0, 0);
     assert.equal(h.e.state.virtualPos[LEADER].BTC, undefined);
     assert.equal(Object.keys(h.e.state.orderClientIds).length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('engine simulation: emergency close waits for an in-flight fill and the fill is still booked', async () => {
+  const h = createHarness({ virtual: { BTC: 1 }, master: { BTC: 1 } });
+  try {
+    let releaseFill!: () => void;
+    const fillGate = new Promise<void>((resolve) => {
+      releaseFill = resolve;
+    });
+    h.market.orderBehaviors.push({ type: 'fill', fraction: 1, gate: fillGate });
+    enqueueFill(h.e, {
+      tid: 'sim-inflight-emergency-close-1',
+      time: Date.now(),
+      coin: 'BTC',
+      px: 100,
+      sz: 1,
+      side: 'A',
+      dir: 'Close Long',
+      startPosition: 1,
+    });
+    const flushPromise = h.e.flushBatchBuffer();
+    while (h.market.orders.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+    const epochBefore = h.e.stateEpoch;
+    const emergencyPromise = h.e.emergencyCloseAll();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(h.e.stateEpoch, epochBefore, 'emergency must wait before invalidating in-flight work');
+    assert.equal(h.market.orders.length, 1, 'emergency must not submit a second order while fill is in flight');
+    releaseFill();
+    await flushPromise;
+    await emergencyPromise;
+    assert.equal(h.market.masterPositions.get('BTC') ?? 0, 0);
+    assert.equal(h.e.auditStore.getAllRecords().at(-1)?.outcome, 'FILLED');
+    assert.equal(
+      h.e.state.processedTids[`${LEADER.toLowerCase()}:sim-inflight-emergency-close-1`] !== undefined,
+      true
+    );
+    assert.equal(h.e.state.virtualPos[LEADER].BTC, undefined);
   } finally {
     h.cleanup();
   }
