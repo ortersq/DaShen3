@@ -256,7 +256,7 @@ export function groupFillsIntoOrders(fills: RawFillInput[]): ReplayOrderGroup[] 
   return out;
 }
 
-function buildEquityLookup(
+export function buildEquityLookup(
   avHistory: [number, string | number][] | undefined,
   fallbackFloor: number
 ): (ts: number) => number {
@@ -279,11 +279,11 @@ function buildEquityLookup(
       if (pts[mid].t <= ts) lo = mid;
       else hi = mid;
     }
-    const a = pts[lo];
-    const b = pts[hi];
-    const span = b.t - a.t;
-    const interp = span > 0 ? a.av + ((ts - a.t) / span) * (b.av - a.av) : a.av;
-    return Math.max(interp, fallbackFloor);
+    // Point-in-time / as-of lookup: only the latest snapshot known at `ts` is
+    // observable. Interpolating toward pts[hi] would use a future balance to
+    // size a historical order and leak look-ahead information into the replay.
+    const lastKnown = pts[lo];
+    return Math.max(lastKnown.av, fallbackFloor);
   };
 }
 

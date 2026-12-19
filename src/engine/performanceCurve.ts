@@ -482,6 +482,30 @@ export function interpolateValueAt(
   return series[series.length - 1].val;
 }
 
+/**
+ * Point-in-time lookup for backtests: return only the latest observation at or
+ * before `ts`. Never use the next (future) snapshot. Before the first
+ * observation, the first value is used only as a normalization anchor, so the
+ * aligned return stays flat until an actual observation becomes available.
+ */
+export function asOfValueAt(
+  series: { t: number; val: number }[],
+  ts: number
+): number {
+  if (series.length === 0) return 0;
+  if (ts <= series[0].t) return series[0].val;
+  if (ts >= series[series.length - 1].t) return series[series.length - 1].val;
+
+  let lo = 0;
+  let hi = series.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (series[mid].t <= ts) lo = mid;
+    else hi = mid;
+  }
+  return series[lo].val;
+}
+
 export function computeLeader1yStats(params: {
   address: string;
   name: string;
@@ -879,7 +903,7 @@ export function alignLeaderCurves(
       val: Math.max(0.0001, 1 + (mode === 'bot' ? p.botReturnPct : p.returnPct) / 100),
     }));
     navSeriesMap[l.address] = ser;
-    const baseVal = ser.length > 0 ? interpolateValueAt(ser, t0) : 1.0;
+    const baseVal = ser.length > 0 ? asOfValueAt(ser, t0) : 1.0;
     baseNavMap[l.address] = baseVal > 0 ? baseVal : 1.0;
   }
 
@@ -888,7 +912,7 @@ export function alignLeaderCurves(
     const returnPctByLeader: Record<string, number> = {};
     for (const l of leaderStats) {
       const ser = navSeriesMap[l.address];
-      const rawNav = ser && ser.length > 0 ? interpolateValueAt(ser, t) : 1.0;
+      const rawNav = ser && ser.length > 0 ? asOfValueAt(ser, t) : 1.0;
       const nav = rawNav / (baseNavMap[l.address] || 1.0);
       navByLeader[l.address] = nav;
       returnPctByLeader[l.address] = Number(((nav - 1) * 100).toFixed(2));

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildEquityLookup,
   groupFillsIntoOrders,
   replayLeaderFills,
   synthesizeTradeReplays,
@@ -9,6 +10,34 @@ import {
 
 const DAY_MS = 24 * 3600 * 1000;
 const BASE_TS = Date.parse('2026-06-01T10:00:00+08:00');
+
+test('buildEquityLookup uses only the latest snapshot known at decision time', () => {
+  const lookup = buildEquityLookup(
+    [
+      [2000, 200],
+      [1000, 100],
+      [3000, 50],
+    ],
+    80
+  );
+
+  // Before the first observation only the first known value (with floor) is available.
+  assert.equal(lookup(500), 100);
+  assert.equal(lookup(1000), 100);
+
+  // Between snapshots the last known value is used, never a blend with the future 200.
+  assert.equal(lookup(1500), 100);
+  assert.equal(lookup(1999), 100);
+  assert.equal(lookup(2000), 200);
+  assert.equal(lookup(2500), 200);
+
+  // After the last observation the last known balance is floored, not future-looking.
+  assert.equal(lookup(3000), 80);
+  assert.equal(lookup(9999), 80);
+
+  // Missing history keeps the existing safe default floor of $1,000.
+  assert.equal(buildEquityLookup([], 250)(1234), 1000);
+});
 
 test('groupFillsIntoOrders aggregates multi-fill orders by oid+coin+side+dir', () => {
   const fills: RawFillInput[] = [
@@ -341,4 +370,3 @@ test('synthesizeTradeReplays counts fills on jointStartMs day when start dates d
   // Both Day-0 close on Early (1 fill) and Day-1 open on Late (1 fill) must be counted
   assert.equal(synth.totalFills, 2);
 });
-

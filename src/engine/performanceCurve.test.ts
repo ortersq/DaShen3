@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { A_ADDR, B_ADDR, C_ADDR, E_ADDR } from './copyLogic';
 import {
   alignLeaderCurves,
+  asOfValueAt,
   buildRawNavSeries,
   computeLeader1yStats,
   parseLedgerCashflows,
@@ -10,6 +11,22 @@ import {
 } from './performanceCurve';
 
 const DAY_MS = 24 * 3600 * 1000;
+
+test('asOfValueAt uses the last known observation and never interpolates future values', () => {
+  const series = [
+    { t: 1000, val: 1.0 },
+    { t: 2000, val: 2.0 },
+    { t: 3000, val: 1.5 },
+  ];
+  assert.equal(asOfValueAt(series, 500), 1.0);
+  assert.equal(asOfValueAt(series, 1000), 1.0);
+  assert.equal(asOfValueAt(series, 1500), 1.0);
+  assert.equal(asOfValueAt(series, 2000), 2.0);
+  assert.equal(asOfValueAt(series, 2999), 2.0);
+  assert.equal(asOfValueAt(series, 3000), 1.5);
+  assert.equal(asOfValueAt(series, 5000), 1.5);
+  assert.equal(asOfValueAt([], 1000), 0);
+});
 
 test('buildRawNavSeries uses Modified Dietz TWR and fixes empty-wallet post-loss withdrawals', () => {
   const t0 = Date.UTC(2026, 0, 1);
@@ -546,7 +563,6 @@ test('simulateCopyPortfolioCurve supports configured and equal modes for dynamic
   });
   assert.ok(Math.abs(simEqual.totalReturnPct - 40) < 0.5);
 });
-
 
 
 
