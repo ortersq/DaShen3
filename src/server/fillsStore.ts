@@ -17,7 +17,6 @@ interface DiskFillCacheFile {
   fills: StoredRawFill[];
 }
 
-const CACHE_DIR = path.resolve(process.cwd(), '.cache', 'hl_fills');
 const FRESH_TTL_MS = 120_000;
 const PAGE_LIMIT = 2000;
 const MAX_PAGES_PER_SYNC = 60; // up to 120,000 fills per sync
@@ -69,10 +68,15 @@ function sleep(ms: number): Promise<void> {
 export class LeaderFillsStore {
   private memoryCache = new Map<string, DiskFillCacheFile>();
   private inflightSyncs = new Map<string, Promise<StoredRawFill[]>>();
+  private readonly cacheDir: string;
+
+  constructor(cacheDir = path.resolve(process.cwd(), '.cache', 'hl_fills')) {
+    this.cacheDir = cacheDir;
+  }
 
   private getFilePath(address: string): string {
     const clean = address.toLowerCase().replace(/[^a-z0-9x]/g, '');
-    return path.join(CACHE_DIR, `${clean}.json`);
+    return path.join(this.cacheDir, `${clean}.json`);
   }
 
   private readDiskCache(address: string): DiskFillCacheFile | null {
@@ -98,7 +102,7 @@ export class LeaderFillsStore {
     const key = address.toLowerCase();
     this.memoryCache.set(key, payload);
     try {
-      fs.mkdirSync(CACHE_DIR, { recursive: true });
+      fs.mkdirSync(this.cacheDir, { recursive: true });
       const fp = this.getFilePath(key);
       const tmp = `${fp}.${process.pid}.${Date.now()}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(payload), 'utf8');

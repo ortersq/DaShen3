@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import {
   ExchangeClient,
   HttpTransport,
@@ -102,6 +103,13 @@ interface TradeExecutionOutcome {
 
 export type KeyMode = 'unconfigured' | 'readonly' | 'full';
 
+export interface HyperliquidCopyEngineOptions {
+  /** Isolate state, logs and caches for deterministic tests or a sandboxed instance. */
+  workDir?: string;
+  infoClient?: InfoClient<any>;
+  exchangeClient?: ExchangeClient | null;
+}
+
 export interface PositionSnapshot {
   dex: string;
   coin: string;
@@ -172,6 +180,7 @@ interface PersistedBotState {
   globalPauseReason: string;
   openTimestamps: number[];
   lastCoinWave: Record<string, number>;
+  orderClientIds: Record<string, string>;
   lastHeartbeatDate: string;
   tier?: number;
   wasDual: boolean;
@@ -205,6 +214,12 @@ function maskAddress(addr: string): string {
   return `${addr.slice(0, 6)}...${addr.slice(-4)}`;
 }
 
+function makeClientOrderId(seed: string): `0x${string}` {
+  // Hyperliquid cloid is a 16-byte hex value. A deterministic seed lets the
+  // same unresolved batch/retry reuse the same client order ID after a crash.
+  return `0x${crypto.createHash('sha256').update(seed).digest('hex').slice(0, 32)}` as `0x${string}`;
+}
+
 function createEmptyState(leaderAddresses: string[]): PersistedBotState {
   const virtualPos: Record<string, Record<string, number>> = {};
   const pendingDelta: Record<string, Record<string, number>> = {};
@@ -227,6 +242,7 @@ function createEmptyState(leaderAddresses: string[]): PersistedBotState {
     globalPauseReason: '',
     openTimestamps: [],
     lastCoinWave: {},
+    orderClientIds: {},
     lastHeartbeatDate: '',
     tier: 1,
     wasDual: false,
@@ -249,7 +265,7 @@ export class HyperliquidCopyEngine {
   private notifyWebhookUrl = (process.env.NOTIFY_WEBHOOK_URL ?? '').trim();
 
   private httpTransport = new HttpTransport({ timeout: 15000 });
-  private infoClient = new InfoClient({ transport: this.httpTransport });
+  private infoClient: InfoClient<any> = new InfoClient({ transport: this.httpTransport });
   private symbolConverter: SymbolConverter | null = null;
   private exchangeClient: ExchangeClient | null = null;
   private wsTransport: WebSocketTransport | null = null;
@@ -309,8 +325,9 @@ export class HyperliquidCopyEngine {
   private lastWsReconnectAttemptMs = 0;
   private isGeneratingDailyReport = false;
   private started = false;
-  private fillsStore = new LeaderFillsStore();
-  private auditStore = new CopyAuditStore();
+  private readonly workDir: string;
+  private readonly fillsStore: LeaderFillsStore;
+  private readonly auditStore: CopyAuditStore;
   private portfolioHistoryCache = new Map<
     string,
     {
@@ -335,7 +352,12 @@ export class HyperliquidCopyEngine {
     }
   > = {};
 
-  constructor() {
+  constructor(options: HyperliquidCopyEngineOptions = {}) {
+    this.workDir = path.resolve(options.workDir ?? process.cwd());
+    this.fillsStore = new LeaderFillsStore(path.join(this.workDir, '.cache', 'hl_fills'));
+    this.auditStore = new CopyAuditStore(path.join(this.workDir, '.cache'));
+    if (options.infoClient) this.infoClient = options.infoClient;
+    if (options.exchangeClient !== undefined) this.exchangeClient = options.exchangeClient;
     this.loadLeadersConfig();
     this.state = createEmptyState(this.leaderOrder);
     this.auditStore.init();
@@ -343,7 +365,7 @@ export class HyperliquidCopyEngine {
   }
 
   private getLeadersConfigFilePath(): string {
-    return path.resolve(process.cwd(), 'leaders_config.json');
+    return path.resolve(this.workDir, 'leaders_config.json');
   }
 
   private getOrderedLeaders(): LeaderConfig[] {
@@ -439,7 +461,7 @@ export class HyperliquidCopyEngine {
   }
 
   private getStateFilePath(): string {
-    return path.resolve(process.cwd(), this.dryRun ? 'copy_state_dry.json' : 'copy_state_live.json');
+    return path.resolve(this.workDir, this.dryRun ? 'copy_state_dry.json' : 'copy_state_live.json');
   }
 
   private getPerpDexs(): string[] {
@@ -481,7 +503,9 @@ export class HyperliquidCopyEngine {
       msg.includes('[实际成交]') ||
       msg.includes('[紧急]') ||
       msg.includes('[熔断]') ||
-      msg.includes('[启动对账差异]')
+      msg.includes('[启动对账差异]') ||
+      msg.includes('[对账保护]') ||
+      msg.includes('[订单结果未知]')
     ) {
       void this.sendPhoneNotify(line);
     } else if (msg.includes('[模拟下单]') && this.notifyInDryRun) {
@@ -650,6 +674,10 @@ export class HyperliquidCopyEngine {
         processedTids: loaded.processedTids ?? {},
         openTimestamps: Array.isArray(loaded.openTimestamps) ? loaded.openTimestamps : [],
         lastCoinWave: loaded.lastCoinWave && typeof loaded.lastCoinWave === 'object' ? loaded.lastCoinWave : {},
+        orderClientIds:
+          loaded.orderClientIds && typeof loaded.orderClientIds === 'object'
+            ? loaded.orderClientIds
+            : {},
       };
     } else {
       this.state = base;
@@ -680,6 +708,24 @@ export class HyperliquidCopyEngine {
     } catch {
       // ignore disk write issues in read-only containers
     }
+  }
+
+  private getOrCreateOrderSeed(scopeKey: string, prefix: string): string {
+    const existing = this.state.orderClientIds?.[scopeKey];
+    if (existing) return existing;
+    const seed = `${prefix}:${crypto.randomBytes(16).toString('hex')}`;
+    if (!this.state.orderClientIds) this.state.orderClientIds = {};
+    this.state.orderClientIds[scopeKey] = seed;
+    // Persist the idempotency seed before submitting an order that has no
+    // naturally unique leader tid (orphan-close retries).
+    this.saveState();
+    return seed;
+  }
+
+  private clearOrderSeed(scopeKey: string): boolean {
+    if (!this.state.orderClientIds?.[scopeKey]) return false;
+    delete this.state.orderClientIds[scopeKey];
+    return true;
   }
 
   public getKeyMode(): KeyMode {
@@ -1546,13 +1592,164 @@ export class HyperliquidCopyEngine {
     return { sz: floorSize(rawSz, dec), szDec: dec, supported: true };
   }
 
+  private async resolveUncertainOrder(
+    coin: string,
+    cloid: `0x${string}`,
+    orderStartMs: number,
+    fallbackPx: number
+  ): Promise<
+    | { kind: 'filled'; filledSz: number; avgPx: number; oid: number | null; statusLabel: string }
+    | { kind: 'unfilled'; statusLabel: string }
+    | { kind: 'unknown'; statusLabel: string }
+  > {
+    let lastStatus = 'unknownOid';
+    let knownOid: number | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 200));
+
+      let orderResp: any = null;
+      try {
+        orderResp = await this.infoClient.orderStatus({ user: this.masterAddress, oid: cloid });
+      } catch {
+        // The fill lookup below may still prove execution even if status is unavailable.
+      }
+      if (orderResp?.status === 'order') {
+        lastStatus = String(orderResp.order?.status ?? 'unknown');
+        const reportedOid = Number(orderResp.order?.order?.oid ?? 0);
+        if (Number.isFinite(reportedOid) && reportedOid > 0) knownOid = reportedOid;
+      }
+
+      let fills: any[] = [];
+      try {
+        const raw = await this.infoClient.userFillsByTime({
+          user: this.masterAddress,
+          startTime: Math.max(0, orderStartMs - 5000),
+          aggregateByTime: false,
+        });
+        fills = Array.isArray(raw) ? raw : [];
+      } catch {
+        fills = [];
+      }
+      const matching = fills.filter(
+        (f) =>
+          String(f.cloid ?? '').toLowerCase() === cloid.toLowerCase() ||
+          (knownOid !== null && Number(f.oid) === knownOid)
+      );
+      if (matching.length > 0) {
+        let filledSz = 0;
+        let notional = 0;
+        let oid = knownOid;
+        for (const f of matching) {
+          const sz = Math.abs(Number(f.sz ?? 0));
+          const px = Number(f.px ?? 0);
+          if (sz > 0 && px > 0) {
+            filledSz += sz;
+            notional += sz * px;
+          }
+          if (oid === null && Number(f.oid ?? 0) > 0) oid = Number(f.oid);
+        }
+        if (filledSz > 0) {
+          return {
+            kind: 'filled',
+            filledSz: Number(filledSz.toFixed(8)),
+            avgPx: notional / filledSz,
+            oid,
+            statusLabel: `reconciled_fill_${lastStatus}`,
+          };
+        }
+      }
+
+      if (orderResp?.status === 'order') {
+        const orderInfo = orderResp.order?.order ?? {};
+        if (lastStatus === 'filled') {
+          const originalSz = Number(orderInfo.origSz ?? 0);
+          if (originalSz > 0) {
+            return {
+              kind: 'filled',
+              filledSz: originalSz,
+              avgPx: Number(orderInfo.limitPx) || fallbackPx,
+              oid: knownOid,
+              statusLabel: 'reconciled_status_filled',
+            };
+          }
+        }
+        if (!['open', 'triggered', 'filled'].includes(lastStatus)) {
+          return { kind: 'unfilled', statusLabel: lastStatus };
+        }
+      }
+    }
+    return { kind: 'unknown', statusLabel: lastStatus };
+  }
+
+  private async reconcileAmbiguousOrder(
+    coin: string,
+    cloid: `0x${string}`,
+    orderStartMs: number,
+    midPx: number,
+    limitPx: number,
+    reason: string
+  ): Promise<TradeExecutionOutcome> {
+    const resolved = await this.resolveUncertainOrder(coin, cloid, orderStartMs, midPx);
+    if (resolved.kind === 'filled') {
+      this.logMsg(
+        `[结果核对] ${coin} 已确认实际成交 ${resolved.filledSz} @ $${resolved.avgPx.toFixed(
+          6
+        )} | OID=${resolved.oid ?? '-'} | ${resolved.statusLabel}`
+      );
+      return {
+        filledSz: resolved.filledSz,
+        avgPx: resolved.avgPx,
+        midPx,
+        limitPx,
+        oid: resolved.oid,
+        orderRttMs: Date.now() - orderStartMs,
+        statusLabel: resolved.statusLabel,
+        errorMsg: '',
+        outcome: 'FILLED',
+      };
+    }
+    if (resolved.kind === 'unfilled') {
+      this.logMsg(`[结果核对] ${coin} 已确认未成交 (${resolved.statusLabel})`);
+      return {
+        filledSz: 0,
+        avgPx: 0,
+        midPx,
+        limitPx,
+        oid: null,
+        orderRttMs: Date.now() - orderStartMs,
+        statusLabel: resolved.statusLabel,
+        errorMsg: `交易所订单状态=${resolved.statusLabel}，未发现成交`,
+        outcome: 'REJECTED',
+      };
+    }
+
+    this.state.globalManualPause = true;
+    this.state.globalPauseReason = `订单结果未知 ${coin} cloid=${cloid}，已暂停新开仓待人工核对`;
+    this.saveState();
+    this.logMsg(
+      `[订单结果未知] ${coin} 请求异常且暂无法确认成交: ${reason}；已全局暂停新开仓并保留原账本`
+    );
+    return {
+      filledSz: 0,
+      avgPx: 0,
+      midPx,
+      limitPx,
+      oid: null,
+      orderRttMs: Date.now() - orderStartMs,
+      statusLabel: 'outcome_unknown',
+      errorMsg: `订单结果未知: ${reason}`,
+      outcome: 'ERROR',
+    };
+  }
+
   private async executeTrade(
     coin: string,
     isBuy: boolean,
     sz: number,
     refPx: number,
     allowReduceClose: boolean,
-    vwapRef = 0
+    vwapRef = 0,
+    orderKey?: string
   ): Promise<TradeExecutionOutcome> {
     if (sz <= 0) {
       return {
@@ -1640,6 +1837,10 @@ export class HyperliquidCopyEngine {
     let midPx = refPx;
     let rawLimitPx = 0;
     const orderStartMs = Date.now();
+    const cloid = makeClientOrderId(
+      orderKey ??
+        `unscoped:${coin}:${isBuy ? 'B' : 'A'}:${sz}:${orderStartMs}:${crypto.randomBytes(12).toString('hex')}`
+    );
     try {
       if (!this.leverageSetCoins.has(coin)) {
         const targetLev = Math.max(
@@ -1729,6 +1930,7 @@ export class HyperliquidCopyEngine {
             p: limitPxStr,
             s: szStr,
             r: allowReduceClose,
+            c: cloid,
             t: { limit: { tif: 'Ioc' } },
           },
         ],
@@ -1743,21 +1945,39 @@ export class HyperliquidCopyEngine {
       );
       const statuses = res.response?.data?.statuses ?? [];
       if (statuses.length === 0) {
-        return {
-          filledSz: 0,
-          avgPx: 0,
+        return await this.reconcileAmbiguousOrder(
+          coin,
+          cloid,
+          orderStartMs,
           midPx,
-          limitPx: parsedLimitPx,
-          oid: null,
-          orderRttMs: rttMs,
-          statusLabel: 'empty_status',
-          errorMsg: '交易所返回空状态数组',
-          outcome: 'REJECTED',
-        };
+          parsedLimitPx,
+          '交易所返回空状态数组'
+        );
       }
       const st0 = statuses[0] as unknown as Record<string, unknown>;
       if ('error' in st0) {
         const errMsg = String(st0.error);
+        if (/cloid|client order|duplicate|already (used|exists)/i.test(errMsg)) {
+          const resolved = await this.resolveUncertainOrder(coin, cloid, orderStartMs, midPx);
+          if (resolved.kind === 'filled') {
+            this.logMsg(
+              `[结果核对] ${coin} 重复客户端订单号已对应实际成交 ${resolved.filledSz} @ $${resolved.avgPx.toFixed(
+                6
+              )} | OID=${resolved.oid ?? '-'}`
+            );
+            return {
+              filledSz: resolved.filledSz,
+              avgPx: resolved.avgPx,
+              midPx,
+              limitPx: parsedLimitPx,
+              oid: resolved.oid,
+              orderRttMs: rttMs,
+              statusLabel: resolved.statusLabel,
+              errorMsg: '',
+              outcome: 'FILLED',
+            };
+          }
+        }
         this.logMsg(`[下单被拒] ${errMsg}`);
         return {
           filledSz: 0,
@@ -1793,37 +2013,32 @@ export class HyperliquidCopyEngine {
           outcome: 'FILLED',
         };
       }
-      return {
-        filledSz: 0,
-        avgPx: 0,
+      return await this.reconcileAmbiguousOrder(
+        coin,
+        cloid,
+        orderStartMs,
         midPx,
-        limitPx: parsedLimitPx,
-        oid: null,
-        orderRttMs: rttMs,
-        statusLabel: String(st0),
-        errorMsg: 'IOC 订单未立即成交',
-        outcome: 'REJECTED',
-      };
+        parsedLimitPx,
+        `IOC 状态未明确成交: ${String(st0)}`
+      );
     } catch (e) {
       const rttMs = Date.now() - orderStartMs;
       const errMsg = e instanceof Error ? e.message : String(e);
       this.logMsg(`[执行异常] ${coin}: ${errMsg}`);
-      return {
-        filledSz: 0,
-        avgPx: 0,
+      return await this.reconcileAmbiguousOrder(
+        coin,
+        cloid,
+        orderStartMs,
         midPx,
-        limitPx: rawLimitPx,
-        oid: null,
-        orderRttMs: rttMs,
-        statusLabel: 'exception',
-        errorMsg: errMsg,
-        outcome: 'ERROR',
-      };
+        Number.isFinite(rawLimitPx) && rawLimitPx > 0 ? rawLimitPx : midPx,
+        errMsg
+      );
     }
   }
 
   private async flushBatchBuffer(): Promise<void> {
     if (this.isFlushing || this.fillBuffer.size === 0 || !this.masterAddress) return;
+    if (this.state.globalPauseReason.includes('订单结果未知')) return;
     const nowS = Date.now() / 1000;
     const rawBatches: [string, ExtendedFillInput[]][] = [];
     for (const k of Array.from(this.fillBuffer.keys())) {
@@ -2060,7 +2275,11 @@ export class HyperliquidCopyEngine {
                   plan.closeSz,
                   agg.lastPx,
                   plan.canReduce,
-                  agg.vwapPx
+                  agg.vwapPx,
+                  `fullclose:${leader}:${coin}:${extFills
+                    .map((f) => String(f.tid))
+                    .sort()
+                    .join(',')}`
                 );
                 if (this.stateEpoch !== flushEpoch) break;
 
@@ -2424,7 +2643,11 @@ export class HyperliquidCopyEngine {
             execSz,
             agg.lastPx,
             canReduce,
-            agg.vwapPx
+            agg.vwapPx,
+            `batch:${leader}:${coin}:${extFills
+              .map((f) => String(f.tid))
+              .sort()
+              .join(',')}`
           );
           if (this.stateEpoch !== flushEpoch) break;
 
@@ -2499,12 +2722,13 @@ export class HyperliquidCopyEngine {
             didTrade = true;
           } else {
             let pendAfterFail = this.state.pendingDelta[leader]?.[coin] ?? 0;
-            if (execRes.outcome !== 'ERROR' && hasCloseRetry) {
+            const outcomeUnknown = execRes.statusLabel === 'outcome_unknown';
+            if (!outcomeUnknown && execRes.outcome !== 'ERROR' && hasCloseRetry) {
               // Explicitly unfilled/rejected reversal: queue only the leg that
               // closes the old position so the orphan-close loop can recover it.
               pendAfterFail = closeRetryPend;
               this.state.pendingDelta[leader][coin] = closeRetryPend;
-            } else if (!isIncreasingRisk) {
+            } else if (!outcomeUnknown && !isIncreasingRisk) {
               pendAfterFail = Number(newPend.toFixed(8));
               this.state.pendingDelta[leader][coin] = pendAfterFail;
             }
@@ -2535,9 +2759,11 @@ export class HyperliquidCopyEngine {
               canReduce,
               mySide: isBuy ? 'B' : 'A',
               myActionLabel:
-                execRes.outcome !== 'ERROR' && hasCloseRetry
-                  ? `${baseActionLabel}(失败，旧仓待补平)`
-                  : `${baseActionLabel}(失败)`,
+                outcomeUnknown
+                  ? `${baseActionLabel}(结果未知，已暂停)`
+                  : execRes.outcome !== 'ERROR' && hasCloseRetry
+                    ? `${baseActionLabel}(失败，旧仓待补平)`
+                    : `${baseActionLabel}(失败)`,
               myMidPx: execRes.midPx,
               myLimitPx: execRes.limitPx,
               myOid: execRes.oid,
@@ -2561,6 +2787,7 @@ export class HyperliquidCopyEngine {
   private async retryOrphanPendingCloses(): Promise<void> {
     if (this.isFlushing || !this.masterAddress) return;
     if (this.getKeyMode() !== 'full' && !this.dryRun) return;
+    if (this.state.globalPauseReason.includes('订单结果未知')) return;
 
     const nowMs = Date.now();
     const retryEpoch = this.stateEpoch;
@@ -2636,6 +2863,7 @@ export class HyperliquidCopyEngine {
         if (plan.action === 'skip_already_flat_onchain') {
           delete this.state.virtualPos[leader][coin];
           delete this.state.pendingDelta[leader][coin];
+          this.clearOrderSeed(`orphan:${leader}:${coin}`);
           dirty = true;
           this.recordCopyAudit({
             leaderAddress: leader,
@@ -2657,11 +2885,27 @@ export class HyperliquidCopyEngine {
           });
         } else if (plan.action === 'execute') {
           const isBuy = curV < 0;
+          const orphanScope = `orphan:${leader}:${coin}`;
+          const orderSeed = this.getOrCreateOrderSeed(
+            orphanScope,
+            `orphan:${leader}:${coin}:${curV.toFixed(8)}:${pend.toFixed(8)}`
+          );
           this.logMsg(
             `[自动补平] ${leaderFlat ? '大神已清仓' : '大神方向已反转'} ${coin}，自动补单全平残留 ${plan.closeSz}`
           );
-          const execRes = await this.executeTrade(coin, isBuy, plan.closeSz, midPx, plan.canReduce);
+          const execRes = await this.executeTrade(
+            coin,
+            isBuy,
+            plan.closeSz,
+            midPx,
+            plan.canReduce,
+            0,
+            orderSeed
+          );
           if (this.stateEpoch !== retryEpoch) return;
+          if (execRes.statusLabel !== 'outcome_unknown') {
+            if (this.clearOrderSeed(orphanScope)) dirty = true;
+          }
           if (execRes.filledSz > 0) {
             const ledgerUpdate = applyFullCloseFillToLedger({
               curV,
@@ -3129,7 +3373,13 @@ export class HyperliquidCopyEngine {
     for (const p of positions) {
       if (Math.abs(p.szi) < 1e-9) continue;
       const isBuy = p.szi < 0;
-      const execRes = await this.executeTrade(p.coin, isBuy, Math.abs(p.szi), p.entryPx, true);
+      const execRes = await this.executeTrade(
+        p.coin,
+        isBuy,
+        Math.abs(p.szi),
+        p.entryPx,
+        true
+      );
       if (execRes.filledSz <= 0) {
         failedCoins.push(p.coin);
       }

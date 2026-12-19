@@ -1,0 +1,553 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { A_ADDR, B_ADDR, C_ADDR, E_ADDR } from '../engine/copyLogic';
+import { HyperliquidCopyEngine } from './botEngine';
+
+const LEADER = B_ADDR;
+const MASTER = '0x' + 'ab'.repeat(20);
+
+type OrderBehavior =
+  | { type: 'fill'; fraction?: number; avgPx?: number }
+  | { type: 'reject'; message?: string }
+  | { type: 'throw_before' }
+  | { type: 'throw_after'; fraction?: number; avgPx?: number };
+
+class FakeMarket {
+  public readonly prices: Record<string, number>;
+  public readonly masterPositions = new Map<string, number>();
+  public readonly leaderPositions = new Map<string, Map<string, number>>();
+  public readonly orders: any[] = [];
+  public readonly orderBehaviors: OrderBehavior[] = [];
+  public readonly fills: any[] = [];
+  private readonly registeredOrders: any[] = [];
+  public readonly infoClient: any;
+  public readonly exchangeClient: any;
+  public spotStables = 5000;
+  private readonly coinByAsset = new Map<number, string>();
+  private readonly assetByCoin = new Map<string, number>();
+  private nextOid = 9000;
+
+  constructor(prices: Record<string, number>) {
+    this.prices = { ...prices };
+    Object.keys(prices).forEach((coin, idx) => {
+      this.coinByAsset.set(idx, coin);
+      this.assetByCoin.set(coin, idx);
+    });
+
+    const getPositions = (user: string): Map<string, number> => {
+      if (user.toLowerCase() === MASTER.toLowerCase()) return this.masterPositions;
+      const key = user.toLowerCase();
+      let positions = this.leaderPositions.get(key);
+      if (!positions) {
+        positions = new Map<string, number>();
+        this.leaderPositions.set(key, positions);
+      }
+      return positions;
+    };
+
+    this.infoClient = {
+      allMids: async () => ({ ...this.prices }),
+      spotClearinghouseState: async ({ user }: { user: string }) => ({
+        balances:
+          user.toLowerCase() === MASTER.toLowerCase()
+            ? [{ coin: 'USDC', total: String(this.spotStables) }]
+            : [],
+      }),
+      clearinghouseState: async ({ user, dex }: { user: string; dex?: string }) => {
+        const positions = getPositions(user);
+        const assetPositions = Array.from(positions.entries())
+          .filter(([coin, size]) => {
+            if (Math.abs(size) < 1e-12) return false;
+            return dex ? coin.startsWith(`${dex}:`) : !coin.includes(':');
+          })
+          .map(([coin, szi]) => ({
+            position: {
+              coin,
+              szi: String(szi),
+              positionValue: String(Math.abs(szi) * (this.prices[coin] ?? 0)),
+              unrealizedPnl: '0',
+              entryPx: String(this.prices[coin] ?? 0),
+              leverage: { value: 10 },
+            },
+          }));
+        return {
+          marginSummary: { accountValue: '0' },
+          assetPositions,
+        };
+      },
+      userFillsByTime: async ({ user, startTime }: { user: string; startTime?: number }) =>
+        user.toLowerCase() === MASTER.toLowerCase()
+          ? this.fills.filter((f) => f.time >= Number(startTime ?? 0))
+          : [],
+      orderStatus: async ({ user, oid }: { user: string; oid: string | number }) => {
+        if (user.toLowerCase() !== MASTER.toLowerCase()) return { status: 'unknownOid' };
+        const record =
+          typeof oid === 'string' && oid.startsWith('0x')
+            ? this.registeredOrders.find(
+                (o) => String(o.cloid ?? '').toLowerCase() === oid.toLowerCase()
+              )
+            : this.registeredOrders.find((o) => o.oid === Number(oid));
+        if (!record) return { status: 'unknownOid' };
+        return {
+          status: 'order',
+          order: {
+            status: record.status,
+            statusTimestamp: Date.now(),
+            order: {
+              coin: record.coin,
+              side: record.isBuy ? 'B' : 'A',
+              limitPx: String(record.limitPx),
+              sz: String(Math.max(0, record.origSz - record.filledSz)),
+              oid: record.oid,
+              timestamp: record.timestamp,
+              origSz: String(record.origSz),
+              triggerCondition: '',
+              isTrigger: false,
+              triggerPx: '0',
+              children: [],
+              isPositionTpsl: false,
+              reduceOnly: record.reduceOnly,
+            },
+          },
+        };
+      },
+    };
+
+    this.exchangeClient = {
+      updateLeverage: async () => ({ status: 'ok' }),
+      order: async (payload: any) => {
+        const order = payload.orders[0];
+        const coin = this.coinByAsset.get(order.a);
+        if (!coin) throw new Error(`Unknown asset id ${order.a}`);
+        if (
+          order.c &&
+          this.registeredOrders.some(
+            (o) => String(o.cloid ?? '').toLowerCase() === String(order.c).toLowerCase()
+          )
+        ) {
+          this.orders.push({
+            coin,
+            isBuy: Boolean(order.b),
+            limitPx: String(order.p),
+            size: Number(order.s),
+            reduceOnly: Boolean(order.r),
+            cloid: String(order.c),
+            behavior: { type: 'duplicate_cloid' },
+          });
+          return {
+            status: 'ok',
+            response: {
+              data: { statuses: [{ error: 'Client order id already used' }] },
+            },
+          };
+        }
+        const behavior = this.orderBehaviors.shift() ?? { type: 'fill', fraction: 1 };
+        this.orders.push({
+          coin,
+          isBuy: Boolean(order.b),
+          limitPx: String(order.p),
+          size: Number(order.s),
+          reduceOnly: Boolean(order.r),
+          cloid: order.c ? String(order.c) : undefined,
+          behavior,
+        });
+
+        if (behavior.type === 'reject') {
+          return {
+            status: 'ok',
+            response: { data: { statuses: [{ error: behavior.message ?? 'rejected' }] } },
+          };
+        }
+        if (behavior.type === 'throw_before') throw new Error('simulated network failure before acceptance');
+
+        const fraction = behavior.fraction ?? 1;
+        const filledSz = Number(order.s) * fraction;
+        const avgPx = behavior.avgPx ?? this.prices[coin];
+        const oid = this.nextOid++;
+        if (filledSz > 0) {
+          const signed = (order.b ? 1 : -1) * filledSz;
+          this.masterPositions.set(coin, (this.masterPositions.get(coin) ?? 0) + signed);
+          this.fills.push({
+            coin,
+            side: order.b ? 'B' : 'A',
+            px: String(avgPx),
+            sz: String(filledSz),
+            time: Date.now(),
+            oid,
+            cloid: order.c,
+            tid: `sim-fill-${oid}`,
+          });
+          this.registeredOrders.push({
+            cloid: order.c,
+            oid,
+            coin,
+            isBuy: Boolean(order.b),
+            limitPx: Number(order.p),
+            origSz: Number(order.s),
+            filledSz,
+            reduceOnly: Boolean(order.r),
+            timestamp: Date.now(),
+            status: filledSz < Number(order.s) - 1e-12 ? 'canceled' : 'filled',
+          });
+        }
+        if (behavior.type === 'throw_after') {
+          throw new Error('simulated timeout after exchange accepted the order');
+        }
+        if (filledSz <= 0) {
+          return {
+            status: 'ok',
+            response: { data: { statuses: [{ error: 'IOC order did not fill' }] } },
+          };
+        }
+        return {
+          status: 'ok',
+          response: {
+            data: {
+              statuses: [
+                {
+                  filled: {
+                    totalSz: String(filledSz),
+                    avgPx: String(avgPx),
+                    oid,
+                    cloid: order.c,
+                  },
+                },
+              ],
+            },
+          },
+        };
+      },
+    };
+  }
+
+  public setLeaderPosition(leader: string, coin: string, size: number): void {
+    const key = leader.toLowerCase();
+    let positions = this.leaderPositions.get(key);
+    if (!positions) {
+      positions = new Map<string, number>();
+      this.leaderPositions.set(key, positions);
+    }
+    positions.set(coin, size);
+  }
+
+  public assetId(coin: string): number | undefined {
+    return this.assetByCoin.get(coin);
+  }
+}
+
+interface HarnessOptions {
+  virtual?: Record<string, number>;
+  master?: Record<string, number>;
+  ratio?: number;
+  prices?: Record<string, number>;
+}
+
+function createHarness(options: HarnessOptions = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dashen3-engine-sim-'));
+  const originalConsoleLog = console.log;
+  console.log = () => {};
+  const prices = options.prices ?? { BTC: 100, ETH: 2000, 'xyz:XYZ100': 200 };
+  const market = new FakeMarket(prices);
+  for (const [coin, size] of Object.entries(options.master ?? {})) {
+    market.masterPositions.set(coin, size);
+  }
+  for (const [coin, size] of Object.entries(options.virtual ?? {})) {
+    market.setLeaderPosition(LEADER, coin, 0);
+    // Virtual position is our copied exposure; it does not imply the leader
+    // still holds the same size. Tests set the leader's live position explicitly.
+    void size;
+  }
+
+  const engine = new HyperliquidCopyEngine({
+    workDir: dir,
+    infoClient: market.infoClient,
+    exchangeClient: market.exchangeClient,
+  });
+  const e = wireEngine(engine, market, options);
+
+  return {
+    dir,
+    market,
+    engine,
+    e,
+    cleanup() {
+      console.log = originalConsoleLog;
+      fs.rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+function wireEngine(
+  engine: HyperliquidCopyEngine,
+  market: FakeMarket,
+  options: HarnessOptions = {}
+): any {
+  const e: any = engine;
+  e.dryRun = false;
+  e.followXyz = true;
+  e.masterAddress = MASTER;
+  e.agentPrivateKey = '0x' + '11'.repeat(32);
+  e.accountAbstractionMode = 'unifiedAccount';
+  e.minSessionIngestMs = 0;
+  e.symbolConverter = {
+    getAssetId: (coin: string) => market.assetId(coin),
+    getSzDecimals: () => 2,
+  };
+  e.liveWeights = {
+    [A_ADDR]: 0.3,
+    [B_ADDR]: 0.25,
+    [C_ADDR]: 0.25,
+    [E_ADDR]: 0.2,
+  };
+  e.liveRatios = { [LEADER]: options.ratio ?? 1 };
+  e.leaderLiveEquities = { [LEADER]: 100000 };
+  for (const coin of Object.keys(market.prices)) {
+    e.coinMaxLeverage.set(coin, 10);
+    e.leverageSetCoins.add(coin);
+  }
+  for (const [coin, size] of Object.entries(options.virtual ?? {})) {
+    e.state.virtualPos[LEADER][coin] = size;
+  }
+  return e;
+}
+
+function enqueueFill(e: any, fill: Record<string, unknown>, leader = LEADER): void {
+  e.ingestFill(leader, fill, 'ws');
+  const key = `${leader}::${fill.coin}`;
+  const stale = Date.now() / 1000 - 10;
+  e.bufferFirstArrival.set(key, stale);
+  e.bufferLastArrival.set(key, stale);
+}
+
+test('engine simulation: partial full-close keeps residual and orphan retry flattens it', async () => {
+  const h = createHarness({ virtual: { BTC: 1 }, master: { BTC: 1 } });
+  try {
+    await h.e.refreshMySnapshot(false);
+    h.market.orderBehaviors.push({ type: 'fill', fraction: 0.4 });
+    enqueueFill(h.e, {
+      tid: 'sim-partial-close-1',
+      time: Date.now(),
+      coin: 'BTC',
+      px: 100,
+      sz: 1,
+      side: 'A',
+      dir: 'Close Long',
+      startPosition: 1,
+    });
+    await h.e.flushBatchBuffer();
+
+    assert.equal(h.market.orders.length, 1);
+    assert.equal(h.e.state.virtualPos[LEADER].BTC, 0.6);
+    assert.equal(h.e.state.pendingDelta[LEADER].BTC, -0.6);
+    assert.equal(h.market.masterPositions.get('BTC'), 0.6);
+    let audits = h.e.auditStore.getAllRecords();
+    assert.equal(audits.at(-1).outcome, 'FILLED');
+    assert.equal(audits.at(-1).afterVirtualPos, 0.6);
+    assert.equal(audits.at(-1).pendAfter, -0.6);
+
+    h.market.orderBehaviors.push({ type: 'fill', fraction: 1 });
+    await h.e.retryOrphanPendingCloses();
+
+    assert.equal(h.market.orders.length, 2);
+    assert.equal(h.market.masterPositions.get('BTC'), 0);
+    assert.equal(h.e.state.virtualPos[LEADER].BTC, undefined);
+    assert.equal(h.e.state.pendingDelta[LEADER].BTC, undefined);
+    audits = h.e.auditStore.getAllRecords();
+    assert.equal(audits.at(-1).category, 'ORPHAN_CLOSE');
+    assert.equal(audits.at(-1).outcome, 'FILLED');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('engine simulation: rejected reversal queues old-close leg and retries after leader flips', async () => {
+  const h = createHarness({ virtual: { BTC: 1 }, master: { BTC: 1 } });
+  try {
+    await h.e.refreshMySnapshot(false);
+    h.market.setLeaderPosition(LEADER, 'BTC', -1);
+    h.market.orderBehaviors.push({ type: 'reject', message: 'simulated IOC rejection' });
+    enqueueFill(h.e, {
+      tid: 'sim-reversal-1',
+      time: Date.now(),
+      coin: 'BTC',
+      px: 100,
+      sz: 2,
+      side: 'A',
+      dir: 'Long > Short',
+      startPosition: 1,
+    });
+    await h.e.flushBatchBuffer();
+
+    assert.equal(h.market.orders.length, 1);
+    assert.equal(h.e.state.virtualPos[LEADER].BTC, 1);
+    assert.equal(h.e.state.pendingDelta[LEADER].BTC, -1);
+    assert.equal(h.market.masterPositions.get('BTC'), 1);
+    let audit = h.e.auditStore.getAllRecords().at(-1);
+    assert.equal(audit.outcome, 'REJECTED');
+    assert.match(audit.myActionLabel, /旧仓待补平/);
+
+    h.market.orderBehaviors.push({ type: 'fill', fraction: 1 });
+    await h.e.retryOrphanPendingCloses();
+
+    assert.equal(h.market.orders.length, 2);
+    assert.equal(h.market.masterPositions.get('BTC'), 0);
+    assert.equal(h.e.state.virtualPos[LEADER].BTC, undefined);
+    assert.equal(h.e.state.pendingDelta[LEADER].BTC, undefined);
+    audit = h.e.auditStore.getAllRecords().at(-1);
+    assert.equal(audit.category, 'ORPHAN_CLOSE');
+    assert.equal(audit.outcome, 'FILLED');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('engine simulation: startup ledger mismatch persists a global new-risk pause', async () => {
+  const h = createHarness({ master: { BTC: 0.5 } });
+  try {
+    await h.e.refreshMySnapshot(false);
+    h.e.reconcileOnStartup();
+
+    assert.equal(h.e.state.globalManualPause, true);
+    assert.match(h.e.state.globalPauseReason, /启动对账发现 1 个币种账实不一致/);
+    assert.equal(h.e.isOpenBlocked(LEADER), true);
+    assert.equal(fs.existsSync(path.join(h.dir, 'copy_state_live.json')), true);
+    assert.equal(h.market.orders.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('engine simulation: timeout after exchange acceptance is reconciled from actual fills', async () => {
+  const h = createHarness();
+  try {
+    await h.e.refreshMySnapshot(false);
+    h.market.orderBehaviors.push({ type: 'throw_after', fraction: 0.4 });
+    enqueueFill(h.e, {
+      tid: 'sim-timeout-filled-1',
+      time: Date.now(),
+      coin: 'BTC',
+      px: 100,
+      sz: 1,
+      side: 'B',
+      dir: 'Open Long',
+      startPosition: 0,
+    });
+    await h.e.flushBatchBuffer();
+
+    assert.equal(h.market.orders.length, 1);
+    assert.match(String(h.market.orders[0].cloid), /^0x[0-9a-f]{32}$/);
+    assert.equal(h.market.fills.length, 1);
+    assert.equal(h.market.masterPositions.get('BTC'), 0.4);
+    assert.equal(h.e.state.virtualPos[LEADER].BTC, 0.4);
+    assert.equal(h.e.state.pendingDelta[LEADER].BTC, 0.6);
+    assert.equal(h.e.state.globalManualPause, false);
+    const audit = h.e.auditStore.getAllRecords().at(-1);
+    assert.equal(audit.outcome, 'FILLED');
+    assert.equal(audit.myFilledSz, 0.4);
+    assert.match(audit.reason, /IOC 实盘成交 0.4\/1/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('engine simulation: unknown order outcome fails closed without inventing a fill', async () => {
+  const h = createHarness();
+  try {
+    await h.e.refreshMySnapshot(false);
+    h.market.orderBehaviors.push({ type: 'throw_before' });
+    enqueueFill(h.e, {
+      tid: 'sim-timeout-unknown-1',
+      time: Date.now(),
+      coin: 'BTC',
+      px: 100,
+      sz: 1,
+      side: 'B',
+      dir: 'Open Long',
+      startPosition: 0,
+    });
+    await h.e.flushBatchBuffer();
+
+    assert.equal(h.market.orders.length, 1);
+    assert.equal(h.market.fills.length, 0);
+    assert.equal(h.market.masterPositions.get('BTC'), undefined);
+    assert.equal(h.e.state.virtualPos[LEADER].BTC, undefined);
+    assert.equal(h.e.state.pendingDelta[LEADER].BTC, undefined);
+    assert.equal(h.e.state.globalManualPause, true);
+    assert.match(h.e.state.globalPauseReason, /订单结果未知 BTC cloid=0x/);
+    const audit = h.e.auditStore.getAllRecords().at(-1);
+    assert.equal(audit.outcome, 'ERROR');
+    assert.match(audit.myActionLabel, /结果未知，已暂停/);
+
+    // While an order outcome is unresolved, no further automated orders are sent.
+    enqueueFill(h.e, {
+      tid: 'sim-timeout-unknown-blocked-2',
+      time: Date.now(),
+      coin: 'ETH',
+      px: 2000,
+      sz: 1,
+      side: 'B',
+      dir: 'Open Long',
+      startPosition: 0,
+    });
+    await h.e.flushBatchBuffer();
+    await h.e.retryOrphanPendingCloses();
+    assert.equal(h.market.orders.length, 1);
+    assert.equal(h.market.fills.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('engine simulation: restart before state save reuses cloid and does not double-fill', async () => {
+  const h = createHarness();
+  try {
+    await h.e.refreshMySnapshot(false);
+    h.market.orderBehaviors.push({ type: 'throw_after', fraction: 1 });
+    const originalFill = {
+      tid: 'sim-restart-idempotent-1',
+      time: Date.now(),
+      coin: 'BTC',
+      px: 100,
+      sz: 1,
+      side: 'B',
+      dir: 'Open Long',
+      startPosition: 0,
+    };
+    enqueueFill(h.e, originalFill);
+    await h.e.flushBatchBuffer();
+
+    assert.equal(h.market.orders.length, 1);
+    assert.equal(h.market.fills.length, 1);
+    assert.equal(h.market.masterPositions.get('BTC'), 1);
+    assert.equal(h.e.state.virtualPos[LEADER].BTC, 1);
+
+    // Simulate a crash after the exchange filled the order but before state
+    // persistence. The fresh process has no processedTids/virtualPos for it.
+    fs.rmSync(path.join(h.dir, 'copy_state_live.json'), { force: true });
+    const engine2 = new HyperliquidCopyEngine({
+      workDir: h.dir,
+      infoClient: h.market.infoClient,
+      exchangeClient: h.market.exchangeClient,
+    });
+    const e2 = wireEngine(engine2, h.market);
+    await e2.refreshMySnapshot(false);
+    enqueueFill(e2, { ...originalFill, time: Date.now() });
+    await e2.flushBatchBuffer();
+
+    assert.equal(h.market.orders.length, 2);
+    assert.equal(h.market.orders[1].cloid, h.market.orders[0].cloid);
+    assert.equal(h.market.orders[1].behavior.type, 'duplicate_cloid');
+    assert.equal(h.market.fills.length, 1, 'must not create a second real fill');
+    assert.equal(h.market.masterPositions.get('BTC'), 1);
+    assert.equal(e2.state.virtualPos[LEADER].BTC, 1);
+    assert.equal(e2.state.pendingDelta[LEADER]?.BTC, undefined);
+    const audit = e2.auditStore.getAllRecords().at(-1);
+    assert.equal(audit.outcome, 'FILLED');
+    assert.equal(audit.myFilledSz, 1);
+  } finally {
+    h.cleanup();
+  }
+});

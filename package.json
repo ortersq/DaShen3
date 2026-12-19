@@ -9,7 +9,7 @@
     "start": "NODE_ENV=production node dist/server.js",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "test": "tsx --test src/engine/auditLogger.test.ts src/engine/copyLogic.test.ts src/engine/dailyReport.test.ts src/engine/performanceCurve.test.ts src/engine/tradeReplay.test.ts src/server/auditStore.test.ts src/server/authThrottle.test.ts",
+    "test": "tsx --test src/engine/auditLogger.test.ts src/engine/copyLogic.test.ts src/engine/dailyReport.test.ts src/engine/performanceCurve.test.ts src/engine/tradeReplay.test.ts src/server/auditStore.test.ts src/server/authThrottle.test.ts src/server/botEngine.simulation.test.ts",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
