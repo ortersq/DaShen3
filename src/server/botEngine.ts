@@ -301,6 +301,7 @@ export class HyperliquidCopyEngine {
   private leaderOnchainPositions: Record<string, PositionSnapshot[]> = {};
   private leaderRecentFills: Record<string, RecentLeaderFill[]> = {};
   private leaderLastFetchedAt: Record<string, string | null> = {};
+  private leaderLastFetchSuccessMs: Record<string, number> = {};
   private leaderFetchErrors: Record<string, string | null> = {};
 
   private accountSnapshot: AccountSnapshot = {
@@ -881,6 +882,7 @@ export class HyperliquidCopyEngine {
       this.state = createEmptyState(this.leaderOrder);
       this.accountAbstractionMode = '未配置';
       this.accountSnapshotComplete = false;
+      this.leaderLastFetchSuccessMs = {};
       this.autoModeDesc = '未配置主钱包地址（只读监控公开大神，不展示虚假账户数据）';
       this.accountSnapshot = {
         configured: false,
@@ -914,6 +916,8 @@ export class HyperliquidCopyEngine {
     }
 
     this.masterAddress = nextMaster;
+    // A wallet change requires fresh leader NAV data before new risk can open.
+    this.leaderLastFetchSuccessMs = {};
     if (normalizedKey) {
       this.agentPrivateKey = normalizedKey;
     } else if (params.agentPrivateKey !== undefined && nextKeyRaw === '') {
@@ -1482,16 +1486,23 @@ export class HyperliquidCopyEngine {
               };
             });
 
-          this.leaderLastFetchedAt[addr] = this.formatHmsTz8();
-          this.leaderFetchErrors[addr] = null;
+          const usableEquity =
+            liveEq !== null && Number.isFinite(liveEq) && liveEq > 0 ? liveEq : null;
+          if (usableEquity !== null) {
+            this.leaderLastFetchedAt[addr] = this.formatHmsTz8();
+            this.leaderLastFetchSuccessMs[addr] = Date.now();
+            this.leaderFetchErrors[addr] = null;
+          } else {
+            this.leaderFetchErrors[addr] = '无法获取大神有效实时净值';
+          }
 
-          if (liveEq !== null) {
-            if (liveEq < ENGINE_CONSTANTS.LEADER_MIN_EQUITY) {
+          if (usableEquity !== null) {
+            if (usableEquity < ENGINE_CONSTANTS.LEADER_MIN_EQUITY) {
               this.leaderAutoPaused[addr] = true;
               this.leaderPauseReason[addr] = `净值跌破 $${ENGINE_CONSTANTS.LEADER_MIN_EQUITY.toLocaleString('en-US')}`;
             } else {
               const bigInflow =
-                ENGINE_CONSTANTS.PAUSE_ON_BIG_DEPOSIT && inflow > liveEq * 0.25;
+                ENGINE_CONSTANTS.PAUSE_ON_BIG_DEPOSIT && inflow > usableEquity * 0.25;
               this.leaderAutoPaused[addr] = bigInflow;
               this.leaderPauseReason[addr] = bigInflow
                 ? `24h净充入 $${Math.round(inflow).toLocaleString('en-US')}`
@@ -1500,8 +1511,8 @@ export class HyperliquidCopyEngine {
 
             if (this.masterAddress && myEq > 0) {
               const w = this.liveWeights[addr] ?? 0;
-              const baseInit = cfg.initEquity > 0 ? cfg.initEquity : liveEq;
-              this.liveRatios[addr] = computeSafeLeaderRatio(myEq, w, liveEq, baseInit);
+              const baseInit = cfg.initEquity > 0 ? cfg.initEquity : usableEquity;
+              this.liveRatios[addr] = computeSafeLeaderRatio(myEq, w, usableEquity, baseInit);
             } else {
               this.liveRatios[addr] = 0;
             }
@@ -1532,8 +1543,20 @@ export class HyperliquidCopyEngine {
       Boolean(this.state.manualPaused[addr]) ||
       Boolean(this.leaderAutoPaused[addr]) ||
       Boolean(this.state.onlyReduce[addr]) ||
+      Boolean(this.getLeaderDataGuardReason(addr)) ||
       (this.liveWeights[addr] ?? 0) <= 0
     );
+  }
+
+  private getLeaderDataGuardReason(addr: string, nowMs = Date.now()): string {
+    if (this.leaderFetchErrors[addr]) {
+      return '大神数据刷新失败，暂停新开仓';
+    }
+    const lastSuccessMs = this.leaderLastFetchSuccessMs[addr] ?? 0;
+    if (lastSuccessMs <= 0 || nowMs - lastSuccessMs > 180_000) {
+      return '大神净值数据超过 3 分钟未成功刷新，暂停新开仓';
+    }
+    return '';
   }
 
   private ingestFill(
@@ -2179,9 +2202,12 @@ export class HyperliquidCopyEngine {
           }
 
           if (agg.skippedPureOpenWhenBlocked) {
+            const leaderDataGuard = this.getLeaderDataGuardReason(leader);
             const pauseDesc = this.state.globalManualPause
               ? this.state.globalPauseReason || '全局手动暂停'
-              : this.leaderPauseReason[leader] || (this.state.onlyReduce[leader] ? '仅平不开收尾模式' : '保护暂停');
+              : leaderDataGuard ||
+                this.leaderPauseReason[leader] ||
+                (this.state.onlyReduce[leader] ? '仅平不开收尾模式' : '保护暂停');
             this.recordCopyAudit({
               leaderAddress: leader,
               leaderName: leaderLabel,
@@ -3710,6 +3736,7 @@ export class HyperliquidCopyEngine {
         if (this.state.globalManualPause) reason = this.state.globalPauseReason || '全局手动暂停';
         else if (this.state.manualPaused[addr]) reason = '手动暂停';
         else if (this.state.onlyReduce[addr]) reason = '收尾仅平不开';
+        else if (this.getLeaderDataGuardReason(addr)) reason = this.getLeaderDataGuardReason(addr);
         else reason = this.leaderPauseReason[addr] || '风控触发';
       }
       return {

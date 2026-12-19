@@ -312,6 +312,7 @@ function wireEngine(
   };
   e.liveRatios = { [LEADER]: options.ratio ?? 1 };
   e.leaderLiveEquities = { [LEADER]: 100000 };
+  e.leaderLastFetchSuccessMs = { [LEADER]: Date.now() };
   for (const coin of Object.keys(market.prices)) {
     e.coinMaxLeverage.set(coin, 10);
     e.leverageSetCoins.add(coin);
@@ -764,6 +765,71 @@ test('engine simulation: partial perp DEX snapshot failure blocks new risk', asy
     const skipped = h.e.auditStore.getAllRecords().at(-1);
     assert.equal(skipped.outcome, 'SKIPPED_RISK');
     assert.match(skipped.reason, /任一永续 DEX 仓位刷新失败/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('engine simulation: stale or failed leader NAV data blocks new opens but recovers on success', async () => {
+  const h = createHarness();
+  try {
+    h.e.leaderLastFetchSuccessMs[LEADER] = Date.now() - 181_000;
+    assert.equal(h.e.isOpenBlocked(LEADER), true);
+    assert.match(h.e.getLeaderDataGuardReason(LEADER), /超过 3 分钟未成功刷新/);
+
+    enqueueFill(h.e, {
+      tid: 'sim-stale-leader-blocked-1',
+      time: Date.now(),
+      coin: 'BTC',
+      px: 100,
+      sz: 1,
+      side: 'B',
+      dir: 'Open Long',
+      startPosition: 0,
+    });
+    await h.e.flushBatchBuffer();
+    assert.equal(h.market.orders.length, 0);
+    let audit = h.e.auditStore.getAllRecords().at(-1);
+    assert.equal(audit.outcome, 'SKIPPED_PAUSED');
+    assert.match(audit.reason, /大神净值数据超过 3 分钟未成功刷新/);
+
+    h.e.leaderLastFetchSuccessMs[LEADER] = Date.now();
+    h.e.leaderFetchErrors[LEADER] = 'simulated leader API failure';
+    assert.equal(h.e.isOpenBlocked(LEADER), true);
+    assert.match(h.e.getLeaderDataGuardReason(LEADER), /大神数据刷新失败/);
+    enqueueFill(h.e, {
+      tid: 'sim-failed-leader-blocked-2',
+      time: Date.now(),
+      coin: 'ETH',
+      px: 2000,
+      sz: 1,
+      side: 'B',
+      dir: 'Open Long',
+      startPosition: 0,
+    });
+    await h.e.flushBatchBuffer();
+    assert.equal(h.market.orders.length, 0);
+    audit = h.e.auditStore.getAllRecords().at(-1);
+    assert.equal(audit.outcome, 'SKIPPED_PAUSED');
+    assert.match(audit.reason, /大神数据刷新失败/);
+
+    // A fresh successful NAV snapshot clears the guard for subsequent fills.
+    h.e.leaderFetchErrors[LEADER] = null;
+    h.e.leaderLastFetchSuccessMs[LEADER] = Date.now();
+    h.market.orderBehaviors.push({ type: 'fill', fraction: 1 });
+    enqueueFill(h.e, {
+      tid: 'sim-fresh-leader-allowed-3',
+      time: Date.now(),
+      coin: 'BTC',
+      px: 100,
+      sz: 1,
+      side: 'B',
+      dir: 'Open Long',
+      startPosition: 0,
+    });
+    await h.e.flushBatchBuffer();
+    assert.equal(h.market.orders.length, 1);
+    assert.equal(h.market.masterPositions.get('BTC'), 1);
   } finally {
     h.cleanup();
   }
