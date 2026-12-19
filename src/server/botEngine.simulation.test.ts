@@ -551,3 +551,73 @@ test('engine simulation: restart before state save reuses cloid and does not dou
     h.cleanup();
   }
 });
+
+test('engine simulation: continuous reconciliation detects on-chain drift and pauses new risk', async () => {
+  const h = createHarness({ virtual: { BTC: 1 }, master: { BTC: 1 } });
+  try {
+    await h.e.refreshMySnapshot(false);
+    h.market.masterPositions.set('BTC', 0.2);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    await h.e.reconcileLiveLedgerNow('持续对账');
+
+    assert.equal(h.e.state.globalManualPause, true);
+    assert.match(h.e.state.globalPauseReason, /持续对账发现 1 个币种账实不一致/);
+    assert.equal(h.e.isOpenBlocked(LEADER), true);
+    assert.notEqual(h.e.lastReconciliationSignature, '');
+
+    // Even after the real position matches again, resuming new risk stays an
+    // explicit operator action; reconciliation only clears its alert signature.
+    h.market.masterPositions.set('BTC', 1);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    await h.e.reconcileLiveLedgerNow('持续对账');
+    assert.equal(h.e.state.globalManualPause, true);
+    assert.equal(h.e.lastReconciliationSignature, '');
+    assert.equal(h.market.orders.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('engine simulation: changing weights with kept old positions pauses new risk', async () => {
+  const h = createHarness({ virtual: { BTC: 1 }, master: { BTC: 1 } });
+  try {
+    await h.e.refreshMySnapshot(false);
+    h.e.connectWebSocket = async () => {};
+    h.e.refreshAll = async () => {};
+    await h.engine.updateLeaders([
+      { address: A_ADDR, name: 'A', weightPct: 20 },
+      { address: B_ADDR, name: 'B', weightPct: 35 },
+      { address: C_ADDR, name: 'C', weightPct: 25 },
+      { address: E_ADDR, name: 'E', weightPct: 20 },
+    ]);
+
+    assert.equal(h.e.state.globalManualPause, true);
+    assert.match(h.e.state.globalPauseReason, /权重配置已变更/);
+    assert.equal(h.e.state.virtualPos[LEADER].BTC, 1);
+    assert.equal(h.market.orders.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('engine simulation: missed 09:00 report window is caught up later the same day', async () => {
+  const h = createHarness();
+  try {
+    let generated = 0;
+    h.e.generateAndSendDailyReport = async () => {
+      generated += 1;
+      h.e.state.lastHeartbeatDate = '2026-12-19';
+      return {};
+    };
+    h.e.auditStore.getDailyReports = () => [];
+
+    await h.e.checkDailyHeartbeat(new Date('2026-12-19T08:30:00+08:00'));
+    assert.equal(generated, 0);
+    await h.e.checkDailyHeartbeat(new Date('2026-12-19T11:05:00+08:00'));
+    assert.equal(generated, 1);
+    await h.e.checkDailyHeartbeat(new Date('2026-12-19T11:06:00+08:00'));
+    assert.equal(generated, 1);
+  } finally {
+    h.cleanup();
+  }
+});

@@ -444,7 +444,7 @@ export function OverviewView({
                   )}
                 </div>
                 <p className="text-xs text-slate-400 mt-1">
-                  当前配额拆解：{splitDesc} · 按净值自动动态再平衡，同时继承单笔/总杠杆与充提保护风控
+                  当前配额拆解：{splitDesc} · 新成交按当前权重缩放；权重变化不会自动调整旧仓，若保留大神仍有旧仓将暂停新开仓待人工核对
                 </p>
               </div>
               <div className="text-xs font-mono tabular-nums text-slate-300">

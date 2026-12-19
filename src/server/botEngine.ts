@@ -284,6 +284,8 @@ export class HyperliquidCopyEngine {
   private coinMaxLeverage = new Map<string, number>();
   private lastSymbolReloadMs = 0;
   private stateEpoch = 0;
+  private isReconciling = false;
+  private lastReconciliationSignature = '';
   private lastOrphanCloseRetryMs = new Map<string, number>();
   private notifyCooldown = new Map<string, number>();
   private recentLogs: string[] = [];
@@ -503,8 +505,9 @@ export class HyperliquidCopyEngine {
       msg.includes('[实际成交]') ||
       msg.includes('[紧急]') ||
       msg.includes('[熔断]') ||
-      msg.includes('[启动对账差异]') ||
+      msg.includes('对账差异') ||
       msg.includes('[对账保护]') ||
+      msg.includes('[调权保护]') ||
       msg.includes('[订单结果未知]')
     ) {
       void this.sendPhoneNotify(line);
@@ -1072,6 +1075,7 @@ export class HyperliquidCopyEngine {
       this.cleanupSeenAndOldTids();
       void this.ensureWebSocketHealthy();
       void this.checkDailyHeartbeat();
+      void this.reconcileLiveLedgerNow('持续对账');
     }, 60000);
   }
 
@@ -1292,6 +1296,16 @@ export class HyperliquidCopyEngine {
 
   public async updateLeaders(inputs: ManualLeaderInput[]): Promise<void> {
     const { leadersMap, leaderOrder } = normalizeLeaderConfigs(inputs, this.leadersMap);
+    const weightsChanged =
+      leaderOrder.length !== this.leaderOrder.length ||
+      leaderOrder.some(
+        (addr) =>
+          Math.abs((this.leadersMap[addr]?.triWeight ?? 0) - (leadersMap[addr]?.triWeight ?? 0)) >
+          1e-9
+      );
+    const keptLeadersWithPositions = leaderOrder.filter((addr) =>
+      Object.values(this.state.virtualPos[addr] ?? {}).some((v) => Math.abs(v) > 1e-8)
+    );
 
     const removedWithPos: string[] = [];
     for (const oldAddr of Object.keys(this.state.virtualPos)) {
@@ -1321,6 +1335,13 @@ export class HyperliquidCopyEngine {
     this.leadersMap = leadersMap;
     this.leaderOrder = leaderOrder;
     this.saveLeadersConfig();
+    if (weightsChanged && keptLeadersWithPositions.length > 0) {
+      this.state.globalManualPause = true;
+      if (!this.state.globalPauseReason.includes('订单结果未知')) {
+        this.state.globalPauseReason =
+          '权重配置已变更，保留中的大神仍有旧仓，已暂停新开仓待人工核对';
+      }
+    }
     this.saveState();
 
     this.stateEpoch += 1;
@@ -1335,6 +1356,11 @@ export class HyperliquidCopyEngine {
     if (removedWithPos.length > 0) {
       this.logMsg(
         `[风控收尾] 被移除的大神仍有本地持仓记录 (${removedWithPos.join(', ')})，已自动锁定为仅平不开`
+      );
+    }
+    if (weightsChanged && keptLeadersWithPositions.length > 0) {
+      this.logMsg(
+        `[调权保护] 权重已变化且 ${keptLeadersWithPositions.length} 位保留大神仍有旧仓；旧仓不会自动再平衡，已暂停新开仓，请人工核对或等待旧仓退出后恢复`
       );
     }
 
@@ -3254,11 +3280,13 @@ export class HyperliquidCopyEngine {
     return report;
   }
 
-  private async checkDailyHeartbeat(): Promise<void> {
+  private async checkDailyHeartbeat(now = new Date()): Promise<void> {
     if (this.isGeneratingDailyReport) return;
-    const now = new Date();
-    const { is9Am, datePart } = isMorning9Am(now, 'Asia/Shanghai');
-    if (!is9Am) return;
+    const { hour, datePart } = isMorning9Am(now, 'Asia/Shanghai');
+    // The scheduled 09:00 window used to be only hour 09. If the process was
+    // restarting or offline during that hour, the report was silently skipped
+    // for the entire day. Allow a one-time catch-up any time after 09:00.
+    if (hour < 9) return;
     if (this.state.lastHeartbeatDate === datePart) return;
     const alreadySavedToday = this.auditStore
       .getDailyReports()
@@ -3278,8 +3306,7 @@ export class HyperliquidCopyEngine {
     }
   }
 
-  private reconcileOnStartup(): void {
-    if (this.dryRun || this.getKeyMode() === 'unconfigured') return;
+  private collectReconciliationDifferences() {
     const onchainByCoin: Record<string, number> = {};
     for (const p of this.accountSnapshot.positions) {
       onchainByCoin[p.coin] = p.szi;
@@ -3290,27 +3317,76 @@ export class HyperliquidCopyEngine {
         virtualByCoin[coin] = (virtualByCoin[coin] ?? 0) + size;
       }
     }
-    const differences = findLedgerReconciliationDifferences({
+    return findLedgerReconciliationDifferences({
       virtualByCoin,
       onchainByCoin,
       tolerance: 1e-5,
     });
+  }
+
+  private applyReconciliationPause(
+    differences: ReturnType<HyperliquidCopyEngine['collectReconciliationDifferences']>,
+    label: string
+  ): void {
     if (differences.length === 0) return;
+    const signature = differences
+      .map((d) => `${d.coin}:${d.virtualSize.toFixed(8)}:${d.onchainSize.toFixed(8)}`)
+      .join('|');
+    if (signature === this.lastReconciliationSignature && this.state.globalManualPause) return;
+    this.lastReconciliationSignature = signature;
 
     for (const d of differences) {
       this.logMsg(
-        `[启动对账差异] ${d.coin}: 本地账本=${d.virtualSize.toFixed(6)} vs 链上真实=${d.onchainSize.toFixed(6)}`
+        `[${label}差异] ${d.coin}: 本地账本=${d.virtualSize.toFixed(6)} vs 链上真实=${d.onchainSize.toFixed(6)}`
       );
     }
     // Fail closed: a mismatch means the virtual ledger cannot be trusted for
     // sizing new risk. Closing/reduce-only flows remain available, and an
     // operator must explicitly resume new opens after investigating.
     this.state.globalManualPause = true;
-    this.state.globalPauseReason = `启动对账发现 ${differences.length} 个币种账实不一致，已暂停新开仓`;
+    if (!this.state.globalPauseReason.includes('订单结果未知')) {
+      this.state.globalPauseReason = `${label}发现 ${differences.length} 个币种账实不一致，已暂停新开仓`;
+    }
     this.saveState();
     this.logMsg(
       `[对账保护] ${this.state.globalPauseReason}；请核对真实持仓与 copy_state 后再手动恢复`
     );
+  }
+
+  private reconcileOnStartup(): void {
+    if (this.dryRun || this.getKeyMode() === 'unconfigured') return;
+    this.applyReconciliationPause(this.collectReconciliationDifferences(), '启动对账');
+  }
+
+  private async reconcileLiveLedgerNow(label = '持续对账'): Promise<void> {
+    if (
+      this.dryRun ||
+      this.getKeyMode() !== 'full' ||
+      this.isFlushing ||
+      this.isPolling ||
+      this.isReconciling
+    ) {
+      return;
+    }
+    this.isReconciling = true;
+    try {
+      const beforeTs = this.accountSnapshot.updatedTs;
+      await this.refreshMySnapshot(false);
+      // A failed snapshot refresh may leave the old timestamp/value untouched;
+      // never declare reconciliation clean from stale data.
+      if (this.accountSnapshot.updatedTs === beforeTs || this.isFlushing) return;
+      const differences = this.collectReconciliationDifferences();
+      if (differences.length === 0) {
+        if (this.lastReconciliationSignature) {
+          this.lastReconciliationSignature = '';
+          this.logMsg(`[${label}] 账实差异已消除；全局暂停仍保留，需人工确认后恢复新开仓`);
+        }
+        return;
+      }
+      this.applyReconciliationPause(differences, label);
+    } finally {
+      this.isReconciling = false;
+    }
   }
 
   public toggleLeaderPause(address: string): void {
