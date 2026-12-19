@@ -26,6 +26,8 @@ class FakeMarket {
   public readonly infoClient: any;
   public readonly exchangeClient: any;
   public spotStables = 5000;
+  public failSpotQueries = false;
+  public readonly failingPerpDexes = new Set<string>();
   private readonly coinByAsset = new Map<number, string>();
   private readonly assetByCoin = new Map<string, number>();
   private nextOid = 9000;
@@ -50,13 +52,19 @@ class FakeMarket {
 
     this.infoClient = {
       allMids: async () => ({ ...this.prices }),
-      spotClearinghouseState: async ({ user }: { user: string }) => ({
-        balances:
-          user.toLowerCase() === MASTER.toLowerCase()
-            ? [{ coin: 'USDC', total: String(this.spotStables) }]
-            : [],
-      }),
+      spotClearinghouseState: async ({ user }: { user: string }) => {
+        if (this.failSpotQueries) throw new Error('simulated spot snapshot failure');
+        return {
+          balances:
+            user.toLowerCase() === MASTER.toLowerCase()
+              ? [{ coin: 'USDC', total: String(this.spotStables) }]
+              : [],
+        };
+      },
       clearinghouseState: async ({ user, dex }: { user: string; dex?: string }) => {
+        if (this.failingPerpDexes.has(dex ?? '')) {
+          throw new Error(`simulated clearinghouse failure for dex ${dex ?? 'main'}`);
+        }
         const positions = getPositions(user);
         const assetPositions = Array.from(positions.entries())
           .filter(([coin, size]) => {
@@ -682,6 +690,80 @@ test('engine simulation: emergency close partial fill keeps residual attribution
     assert.equal(audit.afterVirtualPos, 0.6);
     assert.equal(audit.myFilledSz, 0.4);
     assert.match(audit.myActionLabel, /部分成交待人工处理/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('engine simulation: incomplete account snapshot blocks new risk until fresh data returns', async () => {
+  const h = createHarness();
+  try {
+    h.market.failSpotQueries = true;
+    await h.e.refreshMySnapshot(false);
+    assert.equal(h.e.accountSnapshotComplete, false);
+
+    enqueueFill(h.e, {
+      tid: 'sim-stale-snapshot-blocked-1',
+      time: Date.now(),
+      coin: 'BTC',
+      px: 100,
+      sz: 1,
+      side: 'B',
+      dir: 'Open Long',
+      startPosition: 0,
+    });
+    await h.e.flushBatchBuffer();
+
+    assert.equal(h.market.orders.length, 0, 'stale spot data must not authorize risk');
+    const skipped = h.e.auditStore.getAllRecords().at(-1);
+    assert.equal(skipped.outcome, 'SKIPPED_RISK');
+    assert.match(skipped.myActionLabel, /账户快照不完整/);
+
+    // After data sources recover, a fresh snapshot permits normal execution.
+    h.market.failSpotQueries = false;
+    await new Promise((resolve) => setTimeout(resolve, 2));
+    await h.e.refreshMySnapshot(false);
+    assert.equal(h.e.accountSnapshotComplete, true);
+    h.market.orderBehaviors.push({ type: 'fill', fraction: 1 });
+    enqueueFill(h.e, {
+      tid: 'sim-stale-snapshot-recovered-2',
+      time: Date.now(),
+      coin: 'ETH',
+      px: 2000,
+      sz: 1,
+      side: 'B',
+      dir: 'Open Long',
+      startPosition: 0,
+    });
+    await h.e.flushBatchBuffer();
+    assert.equal(h.market.orders.length, 1);
+    assert.equal(h.market.masterPositions.get('ETH'), 1);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('engine simulation: partial perp DEX snapshot failure blocks new risk', async () => {
+  const h = createHarness();
+  try {
+    h.market.failingPerpDexes.add('xyz');
+    await h.e.refreshMySnapshot(false);
+    assert.equal(h.e.accountSnapshotComplete, false);
+    enqueueFill(h.e, {
+      tid: 'sim-partial-dex-snapshot-blocked-1',
+      time: Date.now(),
+      coin: 'BTC',
+      px: 100,
+      sz: 1,
+      side: 'A',
+      dir: 'Open Short',
+      startPosition: 0,
+    });
+    await h.e.flushBatchBuffer();
+    assert.equal(h.market.orders.length, 0);
+    const skipped = h.e.auditStore.getAllRecords().at(-1);
+    assert.equal(skipped.outcome, 'SKIPPED_RISK');
+    assert.match(skipped.reason, /任一永续 DEX 仓位刷新失败/);
   } finally {
     h.cleanup();
   }

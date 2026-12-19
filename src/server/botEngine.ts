@@ -315,6 +315,7 @@ export class HyperliquidCopyEngine {
     updatedAt: null,
     updatedTs: 0,
   };
+  private accountSnapshotComplete = false;
 
   private batchTimer: NodeJS.Timeout | null = null;
   private snapshotTimer: NodeJS.Timeout | null = null;
@@ -879,6 +880,7 @@ export class HyperliquidCopyEngine {
       this.exchangeClient = null;
       this.state = createEmptyState(this.leaderOrder);
       this.accountAbstractionMode = '未配置';
+      this.accountSnapshotComplete = false;
       this.autoModeDesc = '未配置主钱包地址（只读监控公开大神，不展示虚假账户数据）';
       this.accountSnapshot = {
         configured: false,
@@ -1125,8 +1127,10 @@ export class HyperliquidCopyEngine {
 
   public async refreshMySnapshot(debugLog = false): Promise<{ equity: number; notional: number }> {
     if (!this.masterAddress) {
+      this.accountSnapshotComplete = false;
       return { equity: 0, notional: 0 };
     }
+    this.accountSnapshotComplete = false;
     if (this.accountAbstractionMode === '未配置' || this.accountAbstractionMode === 'unknown') {
       await this.detectAbstractionMode();
     }
@@ -1151,6 +1155,7 @@ export class HyperliquidCopyEngine {
     let xyzMsAv = 0;
     let hasXyzInMain = false;
     let perpOk = false;
+    let perpFailures = 0;
     const posList: PositionSnapshot[] = [];
     const seenCoins = new Set<string>();
 
@@ -1159,7 +1164,10 @@ export class HyperliquidCopyEngine {
         const st = await this.infoClient.clearinghouseState(
           dex ? { user: this.masterAddress, dex } : { user: this.masterAddress }
         );
-        if (!st) continue;
+        if (!st) {
+          perpFailures += 1;
+          continue;
+        }
         perpOk = true;
         const msAv = Number(st.marginSummary?.accountValue ?? 0);
         const apList = st.assetPositions ?? [];
@@ -1195,9 +1203,10 @@ export class HyperliquidCopyEngine {
           });
         }
       } catch {
-        // ignore single dex query error
+        perpFailures += 1;
       }
     }
+    const snapshotComplete = spotOk && perpOk && perpFailures === 0;
 
     let perpAvDisplay = this.accountSnapshot.perpAv ?? 0;
     let finalPositions = posList;
@@ -1264,6 +1273,7 @@ export class HyperliquidCopyEngine {
       updatedAt: this.formatHmsTz8(),
       updatedTs: Date.now(),
     };
+    this.accountSnapshotComplete = snapshotComplete;
 
     return { equity: eq, notional: totalNtl };
   }
@@ -2542,6 +2552,40 @@ export class HyperliquidCopyEngine {
               if (this.stateEpoch !== flushEpoch) break;
               batchAddedNtl = 0;
             }
+            if (!this.accountSnapshotComplete) {
+              if (hasCloseRetry) {
+                this.state.pendingDelta[leader][coin] = closeRetryPend;
+              }
+              this.recordCopyAudit({
+                leaderAddress: leader,
+                leaderName: leaderLabel,
+                coin,
+                category: catGuess,
+                outcome: 'SKIPPED_RISK',
+                fills: extFills,
+                curVirtualPos: curV,
+                afterVirtualPos: curV,
+                pendBefore: pend,
+                cleanedPend: agg.cleanedPend,
+                pendAfter: this.state.pendingDelta[leader]?.[coin] ?? 0,
+                batchOpenDelta: agg.batchOpenDelta,
+                batchCloseDelta: agg.batchCloseDelta,
+                totalNewDelta: agg.totalNewDelta,
+                targetScaledSz: Math.abs(newPend),
+                flooredExecSz: execSz,
+                targetNotionalUsd: notional,
+                totalVirtualPosBefore: totalVBefore,
+                mySide: isBuy ? 'B' : 'A',
+                myActionLabel: hasCloseRetry
+                  ? '账户快照不完整·拦截加风险(旧仓待补平)'
+                  : '账户快照不完整·拦截加风险',
+                reason:
+                  '现货或任一永续 DEX 仓位刷新失败，无法确认实时净值/敞口，禁止新增风险；等待下一轮快照恢复',
+              });
+              this.markFillsProcessed(leader, fills);
+              stateDirty = true;
+              continue;
+            }
             const myEq = this.accountSnapshot.equity ?? 0;
             const myNtl = this.accountSnapshot.notional ?? 0;
 
@@ -3389,6 +3433,7 @@ export class HyperliquidCopyEngine {
       // A failed snapshot refresh may leave the old timestamp/value untouched;
       // never declare reconciliation clean from stale data.
       if (this.accountSnapshot.updatedTs === beforeTs || this.isFlushing) return;
+      if (!this.accountSnapshotComplete) return;
       const differences = this.collectReconciliationDifferences();
       if (differences.length === 0) {
         if (this.lastReconciliationSignature) {
