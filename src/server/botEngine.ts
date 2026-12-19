@@ -3473,6 +3473,15 @@ export class HyperliquidCopyEngine {
       if (execRes.filledSz <= 0) {
         failedCoins.push(p.coin);
       }
+      const signedEmergencyFill = (isBuy ? 1 : -1) * execRes.filledSz;
+      let emergencyRemaining = p.szi + signedEmergencyFill;
+      if (
+        !Number.isFinite(emergencyRemaining) ||
+        Math.abs(emergencyRemaining) < 1e-8 ||
+        emergencyRemaining * p.szi <= 0
+      ) {
+        emergencyRemaining = 0;
+      }
       this.recordCopyAudit({
         leaderAddress: 'emergency',
         leaderName: '全局一键全平',
@@ -3481,7 +3490,7 @@ export class HyperliquidCopyEngine {
         outcome: execRes.filledSz > 0 ? execRes.outcome : execRes.outcome === 'ERROR' ? 'ERROR' : 'REJECTED',
         fills: [],
         curVirtualPos: p.szi,
-        afterVirtualPos: execRes.filledSz > 0 ? 0 : p.szi,
+        afterVirtualPos: Number(emergencyRemaining.toFixed(8)),
         pendBefore: 0,
         cleanedPend: 0,
         pendAfter: 0,
@@ -3491,14 +3500,22 @@ export class HyperliquidCopyEngine {
         totalVirtualPosBefore: p.szi,
         canReduce: true,
         mySide: isBuy ? 'B' : 'A',
-        myActionLabel: '紧急一键全平',
+        myActionLabel:
+          execRes.filledSz > 0 && emergencyRemaining !== 0
+            ? '紧急一键全平(部分成交待人工处理)'
+            : '紧急一键全平',
         myMidPx: execRes.midPx,
         myLimitPx: execRes.limitPx,
         myAvgPx: execRes.avgPx,
         myFilledSz: execRes.filledSz,
         myOid: execRes.oid,
         orderRttMs: execRes.orderRttMs,
-        reason: execRes.filledSz > 0 ? `紧急全平成交 (${execRes.statusLabel})` : execRes.errorMsg || '紧急全平未成交',
+        reason:
+          execRes.filledSz > 0
+            ? emergencyRemaining !== 0
+              ? `紧急全平仅成交 ${execRes.filledSz}/${Math.abs(p.szi)}，剩余 ${emergencyRemaining} (${execRes.statusLabel})`
+              : `紧急全平成交 (${execRes.statusLabel})`
+            : execRes.errorMsg || '紧急全平未成交',
       });
     }
 
@@ -3506,6 +3523,11 @@ export class HyperliquidCopyEngine {
     const remainingCoins = this.accountSnapshot.positions
       .filter((p) => Math.abs(p.szi) >= 1e-9)
       .map((p) => p.coin);
+    const remainingByCoin = new Map(
+      this.accountSnapshot.positions
+        .filter((p) => Math.abs(p.szi) >= 1e-9)
+        .map((p) => [p.coin, p.szi] as const)
+    );
 
     for (const a of this.getAllTrackedAddresses()) {
       if (remainingCoins.length === 0) {
@@ -3518,6 +3540,37 @@ export class HyperliquidCopyEngine {
             delete this.state.pendingDelta[a][coin];
           }
         }
+      }
+    }
+    if (remainingCoins.length > 0) {
+      // Attribute the actual partially-closed residual back to leaders by the
+      // same proportions as before the emergency. Stale pending targets are
+      // discarded because the emergency action superseded them.
+      for (const coin of remainingCoins) {
+        const actualRemaining = remainingByCoin.get(coin) ?? 0;
+        const virtualTotal = this.getAllTrackedAddresses().reduce(
+          (sum, a) => sum + (this.state.virtualPos[a]?.[coin] ?? 0),
+          0
+        );
+        const canScale =
+          Math.abs(virtualTotal) > 1e-8 &&
+          virtualTotal * actualRemaining > 0 &&
+          Math.abs(actualRemaining) <= Math.abs(virtualTotal) + 1e-8;
+        const factor = canScale ? Math.abs(actualRemaining / virtualTotal) : 0;
+        for (const a of this.getAllTrackedAddresses()) {
+          const oldSize = this.state.virtualPos[a]?.[coin];
+          if (oldSize !== undefined) {
+            const scaled = Number((oldSize * factor).toFixed(8));
+            if (scaled === 0) delete this.state.virtualPos[a][coin];
+            else this.state.virtualPos[a][coin] = scaled;
+          }
+          if (this.state.pendingDelta[a]) delete this.state.pendingDelta[a][coin];
+          this.clearOrderSeed(`orphan:${a}:${coin}`);
+        }
+      }
+      this.state.globalManualPause = true;
+      if (!this.state.globalPauseReason.includes('订单结果未知')) {
+        this.state.globalPauseReason = '紧急全平未完全成功，仍有剩余仓位，已暂停新开仓待人工处理';
       }
     }
     this.saveState();

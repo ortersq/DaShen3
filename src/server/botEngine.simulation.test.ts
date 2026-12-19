@@ -663,3 +663,26 @@ test('engine simulation: closing one leader nets correctly against an opposite l
     h.cleanup();
   }
 });
+
+test('engine simulation: emergency close partial fill keeps residual attribution and pauses', async () => {
+  const h = createHarness({ virtual: { BTC: 1 }, master: { BTC: 1 } });
+  try {
+    await h.e.refreshMySnapshot(false);
+    h.market.orderBehaviors.push({ type: 'fill', fraction: 0.4 });
+    await assert.rejects(() => h.engine.emergencyCloseAll(), /部分仓位未能立即全平/);
+
+    assert.equal(h.market.orders.length, 1);
+    assert.equal(h.market.masterPositions.get('BTC'), 0.6);
+    assert.equal(h.e.state.virtualPos[LEADER].BTC, 0.6);
+    assert.equal(h.e.state.pendingDelta[LEADER].BTC, undefined);
+    assert.equal(h.e.state.globalManualPause, true);
+    assert.match(h.e.state.globalPauseReason, /紧急全平未完全成功/);
+    const audit = h.e.auditStore.getAllRecords().at(-1);
+    assert.equal(audit.category, 'EMERGENCY_CLOSE');
+    assert.equal(audit.afterVirtualPos, 0.6);
+    assert.equal(audit.myFilledSz, 0.4);
+    assert.match(audit.myActionLabel, /部分成交待人工处理/);
+  } finally {
+    h.cleanup();
+  }
+});
