@@ -745,6 +745,14 @@ export function planFullCloseOnLeaderFlat(params: {
   }
 
   // DRY_RUN / unavailable on-chain value: operate only on virtual attribution.
+  if (!dryRun) {
+    // A LIVE full close must never guess from the virtual ledger when the
+    // authoritative on-chain position could not be queried. Doing so can emit
+    // an order that increases rather than reduces real exposure.
+    return { action: 'defer_dust', closeSz: 0, canReduce: false, isFullOnchainDust: false };
+  }
+
+  // DRY_RUN: operate only on virtual attribution.
   const closeSz = flooredCurV;
   if (closeSz <= 0) {
     return { action: 'defer_dust', closeSz: 0, canReduce: false, isFullOnchainDust: false };

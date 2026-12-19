@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,7 +23,7 @@ class FakeMarket {
   public readonly orders: any[] = [];
   public readonly orderBehaviors: OrderBehavior[] = [];
   public readonly fills: any[] = [];
-  private readonly registeredOrders: any[] = [];
+  public readonly registeredOrders: any[] = [];
   public readonly infoClient: any;
   public readonly exchangeClient: any;
   public spotStables = 5000;
@@ -844,6 +845,96 @@ test('engine snapshot exposes the latest backend restart time in Beijing time', 
     assert.equal(snapshot.lastRestartAtMs, expectedStartMs);
     assert.equal(snapshot.lastRestartAt, '2026-12-19 14:40:05');
     assert.match(snapshot.uptime, /\d+小时/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('engine simulation: unresolved duplicate cloid fails closed and pauses new risk', async () => {
+  const h = createHarness();
+  try {
+    const orderKey = 'duplicate-unresolved';
+    const cloid = `0x${createHash('sha256').update(orderKey).digest('hex').slice(0, 32)}`;
+    h.market.registeredOrders.push({
+      cloid,
+      oid: 77777,
+      coin: 'BTC',
+      isBuy: true,
+      limitPx: 100,
+      origSz: 1,
+      filledSz: 0,
+      reduceOnly: false,
+      timestamp: Date.now(),
+      status: 'open',
+    });
+    const result = await h.e.executeTrade('BTC', true, 1, 100, false, 0, orderKey);
+    assert.equal(result.outcome, 'ERROR');
+    assert.equal(result.statusLabel, 'outcome_unknown');
+    assert.equal(h.e.state.globalManualPause, true);
+    assert.match(h.e.state.globalPauseReason, /订单结果未知 BTC cloid=0x/);
+    assert.equal(h.market.masterPositions.get('BTC') ?? 0, 0);
+    assert.equal(h.e.state.virtualPos[LEADER]?.BTC, undefined);
+    assert.equal(h.market.fills.length, 0);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('engine simulation: partial full-close from a flat net account keeps copied residual attribution', async () => {
+  const h = createHarness();
+  try {
+    // A is long 10, B is short 10: the master net position is flat before A's
+    // close. Closing A must sell 10, and a partial sell of 4 leaves master -4.
+    h.e.liveRatios[A_ADDR] = 1;
+    h.e.leaderLiveEquities[A_ADDR] = 100000;
+    h.e.leaderLastFetchSuccessMs[A_ADDR] = Date.now();
+    h.e.state.virtualPos[A_ADDR].BTC = 10;
+    h.e.state.virtualPos[LEADER].BTC = -10;
+    h.market.orderBehaviors.push({ type: 'fill', fraction: 0.4 });
+    enqueueFill(
+      h.e,
+      {
+        tid: 'sim-offset-partial-close-1',
+        time: Date.now(),
+        coin: 'BTC',
+        px: 100,
+        sz: 10,
+        side: 'A',
+        dir: 'Close Long',
+        startPosition: 10,
+      },
+      A_ADDR
+    );
+    await h.e.flushBatchBuffer();
+    assert.equal(h.market.orders.length, 1);
+    assert.equal(h.market.orders[0].isBuy, false);
+    assert.equal(h.market.masterPositions.get('BTC'), -4);
+    assert.equal(h.e.state.virtualPos[A_ADDR].BTC, 6);
+    assert.equal(h.e.state.pendingDelta[A_ADDR].BTC, -6);
+    assert.equal(h.e.state.virtualPos[LEADER].BTC, -10);
+    assert.equal(h.e.auditStore.getAllRecords().at(-1).afterVirtualPos, 6);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('engine simulation: emergency close refuses incomplete snapshots and clears orphan seeds on success', async () => {
+  const h = createHarness({ virtual: { BTC: 1 }, master: { BTC: 1 } });
+  try {
+    await h.e.refreshMySnapshot(false);
+    h.market.failSpotQueries = true;
+    await assert.rejects(() => h.e.emergencyCloseAll(), /快照不完整/);
+    assert.equal(h.market.orders.length, 0);
+    assert.equal(h.e.state.virtualPos[LEADER].BTC, 1);
+    assert.equal(h.e.state.globalManualPause, true);
+    h.market.failSpotQueries = false;
+    await h.e.refreshMySnapshot(false);
+    h.e.state.orderClientIds[`orphan:${LEADER}:BTC`] = 'legacy-seed';
+    await h.e.emergencyCloseAll();
+    assert.equal(h.market.orders.length, 1);
+    assert.equal(h.market.masterPositions.get('BTC') ?? 0, 0);
+    assert.equal(h.e.state.virtualPos[LEADER].BTC, undefined);
+    assert.equal(Object.keys(h.e.state.orderClientIds).length, 0);
   } finally {
     h.cleanup();
   }

@@ -364,6 +364,22 @@ test('planFullCloseOnLeaderFlat prevents ghost virtualPos on zero on-chain and p
   });
   assert.equal(unsafeMismatch.action, 'defer_dust');
   assert.equal(unsafeMismatch.closeSz, 0);
+
+  // Case 8: LIVE and the authoritative on-chain query failed. Never fall back
+  // to the purely virtual close plan, which may not be reduce-only in reality.
+  const unknownOnchain = planFullCloseOnLeaderFlat({
+    dryRun: false,
+    curV: 10,
+    flooredCurV: 10,
+    onchainSz: null,
+    totalV: 0,
+    lastPx: 100,
+    minOrderUsd: 10.5,
+    szDecimals: 2,
+  });
+  assert.equal(unknownOnchain.action, 'defer_dust');
+  assert.equal(unknownOnchain.closeSz, 0);
+  assert.equal(unknownOnchain.canReduce, false);
 });
 
 test('applyFullCloseFillToLedger preserves residual after a partial full-close fill', () => {

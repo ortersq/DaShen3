@@ -1782,6 +1782,17 @@ export class HyperliquidCopyEngine {
       };
     }
 
+    return this.markOutcomeUnknown(coin, cloid, orderStartMs, midPx, limitPx, reason);
+  }
+
+  private markOutcomeUnknown(
+    coin: string,
+    cloid: `0x${string}`,
+    orderStartMs: number,
+    midPx: number,
+    limitPx: number,
+    reason: string
+  ): TradeExecutionOutcome {
     this.state.globalManualPause = true;
     this.state.globalPauseReason = `订单结果未知 ${coin} cloid=${cloid}，已暂停新开仓待人工核对`;
     this.saveState();
@@ -2036,6 +2047,18 @@ export class HyperliquidCopyEngine {
               outcome: 'FILLED',
             };
           }
+          // A duplicate client order id proves an earlier order with this id
+          // exists, but not that it ended with zero fill. Even a terminal
+          // 'canceled' status can hide a partial fill whose fill record is
+          // lagging. Fail closed instead of downgrading to a definite reject.
+          return this.markOutcomeUnknown(
+            coin,
+            cloid,
+            orderStartMs,
+            midPx,
+            parsedLimitPx,
+            `重复 cloid 无法确认原订单完整结果 (${resolved.statusLabel})`
+          );
         }
         this.logMsg(`[下单被拒] ${errMsg}`);
         return {
@@ -2351,10 +2374,13 @@ export class HyperliquidCopyEngine {
                 );
                 if (this.stateEpoch !== flushEpoch) break;
 
+                // Only a zero-fill attempt may use the "already flat" shortcut.
+                // When any quantity filled, the pre-trade on-chain value is
+                // stale and must never clear the remaining attribution.
                 const postOnchainSz =
                   execRes.filledSz === 0 && !this.dryRun
                     ? await this.getLivePosSafe(this.masterAddress, coin)
-                    : onchainSz;
+                    : null;
                 if (this.stateEpoch !== flushEpoch) break;
                 const onchainAlreadyZero =
                   !this.dryRun && postOnchainSz !== null && Math.abs(postOnchainSz) < 1e-8;
@@ -3505,6 +3531,19 @@ export class HyperliquidCopyEngine {
     if (!this.masterAddress) {
       throw new Error('未配置主钱包地址，无法执行全平操作');
     }
+    if (!this.dryRun) {
+      await this.refreshMySnapshot(false);
+      if (!this.accountSnapshotComplete) {
+        const msg = '紧急全平前账户快照不完整，未发送任何平仓单；已暂停新开仓，请检查数据源后重试';
+        this.state.globalManualPause = true;
+        if (!this.state.globalPauseReason.includes('订单结果未知')) {
+          this.state.globalPauseReason = msg;
+        }
+        this.saveState();
+        this.logMsg(`[紧急] ${msg}`);
+        throw new Error(msg);
+      }
+    }
     this.logMsg('[紧急] 手动触发一键全平所有仓位');
     this.stateEpoch += 1;
     this.fillBuffer.clear();
@@ -3591,6 +3630,16 @@ export class HyperliquidCopyEngine {
     }
 
     await this.refreshMySnapshot(false);
+    if (!this.dryRun && !this.accountSnapshotComplete) {
+      const msg = '紧急全平后账户快照不完整，无法确认剩余仓位，本地账本未清理；已暂停新开仓，请人工核对';
+      this.state.globalManualPause = true;
+      if (!this.state.globalPauseReason.includes('订单结果未知')) {
+        this.state.globalPauseReason = msg;
+      }
+      this.saveState();
+      this.logMsg(`[紧急] ${msg}`);
+      throw new Error(msg);
+    }
     const remainingCoins = this.accountSnapshot.positions
       .filter((p) => Math.abs(p.szi) >= 1e-9)
       .map((p) => p.coin);
@@ -3602,6 +3651,9 @@ export class HyperliquidCopyEngine {
 
     for (const a of this.getAllTrackedAddresses()) {
       if (remainingCoins.length === 0) {
+        for (const scopeKey of Object.keys(this.state.orderClientIds ?? {})) {
+          if (scopeKey.startsWith(`orphan:${a}:`)) delete this.state.orderClientIds[scopeKey];
+        }
         this.state.virtualPos[a] = {};
         this.state.pendingDelta[a] = {};
       } else {
@@ -3609,6 +3661,7 @@ export class HyperliquidCopyEngine {
           if (!remainingCoins.includes(coin)) {
             delete this.state.virtualPos[a][coin];
             delete this.state.pendingDelta[a][coin];
+            this.clearOrderSeed(`orphan:${a}:${coin}`);
           }
         }
       }
