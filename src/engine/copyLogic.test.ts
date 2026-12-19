@@ -302,6 +302,68 @@ test('planFullCloseOnLeaderFlat prevents ghost virtualPos on zero on-chain and p
   assert.equal(partialOnchain.action, 'execute');
   assert.equal(partialOnchain.closeSz, 0.005);
   assert.equal(partialOnchain.canReduce, true);
+
+  // Case 4: Two leaders hold opposite sides. A closes +1 while B keeps -0.5;
+  // the master net position +0.5 must flip to -0.5 by selling the full 1.0.
+  const netFlip = planFullCloseOnLeaderFlat({
+    dryRun: false,
+    curV: 1,
+    flooredCurV: 1,
+    onchainSz: 0.5,
+    totalV: 0.5,
+    lastPx: 100,
+    minOrderUsd: 10.5,
+    szDecimals: 2,
+  });
+  assert.equal(netFlip.action, 'execute');
+  assert.equal(netFlip.closeSz, 1);
+  assert.equal(netFlip.canReduce, false);
+
+  // Case 5: Same-direction leaders; closing one leaves the other long intact
+  // and is a normal reduce-only sell of only that leader's copied size.
+  const sameDirection = planFullCloseOnLeaderFlat({
+    dryRun: false,
+    curV: 1,
+    flooredCurV: 1,
+    onchainSz: 2,
+    totalV: 2,
+    lastPx: 100,
+    minOrderUsd: 10.5,
+    szDecimals: 2,
+  });
+  assert.equal(sameDirection.action, 'execute');
+  assert.equal(sameDirection.closeSz, 1);
+  assert.equal(sameDirection.canReduce, true);
+
+  // Case 6: The account already equals the remaining leader's net exposure;
+  // only virtual attribution must be cleared, with no order.
+  const alreadyAligned = planFullCloseOnLeaderFlat({
+    dryRun: false,
+    curV: 1,
+    flooredCurV: 1,
+    onchainSz: -1,
+    totalV: 0,
+    lastPx: 100,
+    minOrderUsd: 10.5,
+    szDecimals: 2,
+  });
+  assert.equal(alreadyAligned.action, 'skip_already_flat_onchain');
+  assert.equal(alreadyAligned.closeSz, 0);
+
+  // Case 7: A large ledger mismatch that would require trading in the same
+  // direction as the position being closed is deferred, never guessed.
+  const unsafeMismatch = planFullCloseOnLeaderFlat({
+    dryRun: false,
+    curV: 1,
+    flooredCurV: 1,
+    onchainSz: 0,
+    totalV: 2,
+    lastPx: 100,
+    minOrderUsd: 10.5,
+    szDecimals: 2,
+  });
+  assert.equal(unsafeMismatch.action, 'defer_dust');
+  assert.equal(unsafeMismatch.closeSz, 0);
 });
 
 test('applyFullCloseFillToLedger preserves residual after a partial full-close fill', () => {

@@ -685,61 +685,79 @@ export function planFullCloseOnLeaderFlat(params: {
   szDecimals: number;
 }): FullClosePlan {
   const { dryRun, curV, flooredCurV, onchainSz, totalV, lastPx, minOrderUsd, szDecimals } = params;
+  const epsilon = 1e-8;
+  // Removing this leader's virtual position must leave the sum of the other
+  // leaders' virtual positions. That is the target for the master account's
+  // real net position after this close. Using curV alone is wrong when two
+  // leaders hold opposite sides of the same coin (the account only has one net
+  // position, so closing one leg may have to flip the real net position).
+  const desiredTotalAfter = totalV - curV;
 
-  if (!dryRun && onchainSz !== null && Math.abs(onchainSz) < 1e-8) {
-    return {
-      action: 'skip_already_flat_onchain',
-      closeSz: 0,
-      canReduce: false,
-      isFullOnchainDust: false,
-    };
+  if (!dryRun && onchainSz !== null) {
+    if (Math.abs(onchainSz) <= epsilon && Math.abs(desiredTotalAfter) <= epsilon) {
+      return {
+        action: 'skip_already_flat_onchain',
+        closeSz: 0,
+        canReduce: false,
+        isFullOnchainDust: false,
+      };
+    }
+
+    const signedOrder = desiredTotalAfter - onchainSz;
+    if (Math.abs(signedOrder) <= epsilon) {
+      // The real account already equals the remaining leaders' net exposure;
+      // no trade is needed, only clear this leader's virtual attribution.
+      return {
+        action: 'skip_already_flat_onchain',
+        closeSz: 0,
+        canReduce: false,
+        isFullOnchainDust: false,
+      };
+    }
+    if (signedOrder * curV >= 0) {
+      // A full close of this leader must trade opposite to curV. If ledger /
+      // account drift would require the opposite direction, fail closed and
+      // leave the mismatch for reconciliation instead of guessing.
+      return { action: 'defer_dust', closeSz: 0, canReduce: false, isFullOnchainDust: false };
+    }
+
+    const rawCloseSz = Math.abs(signedOrder);
+    const isClosingToFlatTarget = Math.abs(desiredTotalAfter) <= 1e-6;
+    const isFullOnchainDust = isClosingToFlatTarget && rawCloseSz * lastPx < minOrderUsd;
+    // Strip binary floating-point noise (e.g. 0.019999999999999997) before
+    // flooring, otherwise a legitimate exchange-step size loses one tick.
+    const normalizedCloseSz = Number(rawCloseSz.toPrecision(12));
+    const closeSz = isFullOnchainDust ? rawCloseSz : floorSize(normalizedCloseSz, szDecimals);
+    if (closeSz <= 0) {
+      return { action: 'defer_dust', closeSz: 0, canReduce: false, isFullOnchainDust: false };
+    }
+    const signedClose = curV < 0 ? closeSz : -closeSz;
+    const afterTotal = onchainSz + signedClose;
+    const canReduce =
+      isFullOnchainDust ||
+      (Math.abs(afterTotal) < Math.abs(totalV) - 1e-10 &&
+        (totalV * afterTotal >= -1e-12 || Math.abs(afterTotal) < epsilon));
+
+    if (isFullOnchainDust || closeSz * lastPx >= minOrderUsd) {
+      return { action: 'execute', closeSz, canReduce, isFullOnchainDust };
+    }
+    return { action: 'defer_dust', closeSz, canReduce, isFullOnchainDust: false };
   }
 
-  let closeSz = flooredCurV;
-  const sameSignOnchain = onchainSz !== null && curV * onchainSz > 0;
-  const isFullOnchainDust =
-    sameSignOnchain &&
-    Math.abs(onchainSz!) > 0 &&
-    (Math.abs(Math.abs(onchainSz!) - closeSz) / Math.max(Math.abs(onchainSz!), 1e-9) < 1e-4 ||
-      Math.abs(onchainSz!) <= closeSz);
-
-  if (!dryRun && sameSignOnchain && Math.abs(onchainSz!) < closeSz) {
-    const flooredOnchain = floorSize(Math.abs(onchainSz!), szDecimals);
-    closeSz = isFullOnchainDust && flooredOnchain * lastPx < minOrderUsd ? Math.abs(onchainSz!) : flooredOnchain;
-  }
-
+  // DRY_RUN / unavailable on-chain value: operate only on virtual attribution.
+  const closeSz = flooredCurV;
   if (closeSz <= 0) {
-    return {
-      action: sameSignOnchain && Math.abs(onchainSz!) > 0 && isFullOnchainDust ? 'execute' : 'defer_dust',
-      closeSz: isFullOnchainDust ? Math.abs(onchainSz!) : 0,
-      canReduce: isFullOnchainDust,
-      isFullOnchainDust,
-    };
+    return { action: 'defer_dust', closeSz: 0, canReduce: false, isFullOnchainDust: false };
   }
-
-  const isBuy = curV < 0;
-  const signedClose = isBuy ? closeSz : -closeSz;
+  const signedClose = curV < 0 ? closeSz : -closeSz;
   const afterCloseV = totalV + signedClose;
   const canReduce =
-    isFullOnchainDust ||
-    (Math.abs(afterCloseV) < Math.abs(totalV) - 1e-10 &&
-      (totalV * afterCloseV >= -1e-12 || Math.abs(afterCloseV) < 1e-8));
-
-  if (dryRun || closeSz * lastPx >= minOrderUsd || isFullOnchainDust) {
-    return {
-      action: 'execute',
-      closeSz,
-      canReduce,
-      isFullOnchainDust,
-    };
+    Math.abs(afterCloseV) < Math.abs(totalV) - 1e-10 &&
+    (totalV * afterCloseV >= -1e-12 || Math.abs(afterCloseV) < epsilon);
+  if (dryRun || closeSz * lastPx >= minOrderUsd) {
+    return { action: 'execute', closeSz, canReduce, isFullOnchainDust: false };
   }
-
-  return {
-    action: 'defer_dust',
-    closeSz,
-    canReduce,
-    isFullOnchainDust: false,
-  };
+  return { action: 'defer_dust', closeSz, canReduce, isFullOnchainDust: false };
 }
 
 export interface FullCloseFillLedgerUpdate {

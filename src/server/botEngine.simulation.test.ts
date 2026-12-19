@@ -626,3 +626,40 @@ test('engine simulation: missed 09:00 report window is caught up later the same 
     h.cleanup();
   }
 });
+
+test('engine simulation: closing one leader nets correctly against an opposite leader position', async () => {
+  const h = createHarness({ virtual: { BTC: 1 }, master: { BTC: 0.5 } });
+  try {
+    h.e.state.virtualPos[A_ADDR].BTC = -0.5;
+    h.e.liveRatios[A_ADDR] = 1;
+    h.e.leaderLiveEquities[A_ADDR] = 100000;
+    h.market.setLeaderPosition(LEADER, 'BTC', 0);
+    await h.e.refreshMySnapshot(false);
+    h.market.orderBehaviors.push({ type: 'fill', fraction: 1 });
+    enqueueFill(h.e, {
+      tid: 'sim-multi-leader-net-1',
+      time: Date.now(),
+      coin: 'BTC',
+      px: 100,
+      sz: 1,
+      side: 'A',
+      dir: 'Close Long',
+      startPosition: 1,
+    });
+    await h.e.flushBatchBuffer();
+
+    assert.equal(h.market.orders.length, 1);
+    assert.equal(h.market.orders[0].size, 1);
+    assert.equal(h.market.orders[0].isBuy, false);
+    assert.equal(h.market.orders[0].reduceOnly, false);
+    assert.equal(h.market.masterPositions.get('BTC'), -0.5);
+    assert.equal(h.e.state.virtualPos[LEADER].BTC, undefined);
+    assert.equal(h.e.state.virtualPos[A_ADDR].BTC, -0.5);
+    assert.equal(h.e.state.pendingDelta[LEADER].BTC, undefined);
+    const audit = h.e.auditStore.getAllRecords().at(-1);
+    assert.equal(audit.outcome, 'FILLED');
+    assert.equal(audit.afterVirtualPos, 0);
+  } finally {
+    h.cleanup();
+  }
+});

@@ -2282,8 +2282,14 @@ export class HyperliquidCopyEngine {
                   totalNewDelta: agg.totalNewDelta,
                   totalVirtualPosBefore: totalV,
                   mySide: curV < 0 ? 'B' : 'A',
-                  myActionLabel: '链上已平仓·清理账本',
-                  reason: `大神已清仓且主账户链上 ${coin} 持仓为 0，直接核销本地虚拟账本`,
+                  myActionLabel:
+                    onchainSz !== null && Math.abs(onchainSz) <= 1e-8
+                      ? '链上已平仓·清理账本'
+                      : '目标净仓已对齐·清理账本',
+                  reason:
+                    onchainSz !== null && Math.abs(onchainSz) <= 1e-8
+                      ? `大神已清仓且主账户链上 ${coin} 持仓为 0，直接核销本地虚拟账本`
+                      : `移除该大神后其余大神净仓位已与主账户链上 ${coin} 持仓一致，无需下单，直接清理虚拟账本`,
                 });
                 this.markFillsProcessed(leader, fills);
                 this.saveState();
@@ -2907,7 +2913,10 @@ export class HyperliquidCopyEngine {
             mySide: curV < 0 ? 'B' : 'A',
             myActionLabel: '残留巡检清理',
             myMidPx: midPx,
-            reason: `12s 巡检核查: 我方链上 ${coin} 持仓已为 0，自动清理虚拟账本`,
+            reason:
+              onchainSz !== null && Math.abs(onchainSz) <= 1e-8
+                ? `12s 巡检核查: 我方链上 ${coin} 持仓已为 0，自动清理虚拟账本`
+                : `12s 巡检核查: 移除该大神后其余大神净仓位已与链上 ${coin} 一致，无需下单，自动清理虚拟账本`,
           });
         } else if (plan.action === 'execute') {
           const isBuy = curV < 0;
