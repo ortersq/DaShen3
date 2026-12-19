@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { Clock, GitCommitHorizontal, RefreshCw } from 'lucide-react';
+import { APP_BUILD_INFO } from './buildInfo';
 import { AuthGate } from './components/AuthGate';
 import { LeaderHistoryView } from './components/LeaderHistoryView';
 import { LeadersConfigModal } from './components/LeadersConfigModal';
@@ -229,6 +230,35 @@ export default function App() {
           ))}
         </nav>
       </header>
+
+      {/* Prominent build identity: generated from Git at build time. */}
+      <div
+        className="border-b border-blue-400/25 bg-gradient-to-r from-blue-500/[0.12] via-sky-500/[0.07] to-transparent"
+        data-testid="app-build-banner"
+      >
+        <div className="max-w-[1320px] w-full mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 text-xs">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+            <span
+              className="inline-flex items-center gap-1.5 rounded-md border border-blue-400/35 bg-blue-500/15 px-2.5 py-1 font-mono font-bold text-blue-100"
+              title={`完整提交：${APP_BUILD_INFO.commitFull}`}
+              data-testid="app-version"
+            >
+              <GitCommitHorizontal className="w-3.5 h-3.5 text-blue-300" />
+              版本 v{APP_BUILD_INFO.version} · {APP_BUILD_INFO.commitShort}
+            </span>
+            <span
+              className="inline-flex items-center gap-1.5 font-mono text-slate-100"
+              data-testid="app-last-modified"
+            >
+              <Clock className="w-3.5 h-3.5 text-sky-300" />
+              最后修改：{APP_BUILD_INFO.lastModified}（北京时间）
+            </span>
+          </div>
+          <span className="text-[11px] text-slate-400">
+            版本信息由 Git 提交自动写入 · 发布时间均为北京时间
+          </span>
+        </div>
+      </div>
 
       <main className="flex-1 max-w-[1320px] w-full min-w-0 mx-auto px-4 sm:px-6 py-6">
         {actionError && (
