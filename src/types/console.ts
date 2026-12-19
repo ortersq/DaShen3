@@ -4,13 +4,12 @@ import type {
 } from '../engine/performanceCurve';
 import type { LeaderTradeReplayStats } from '../engine/tradeReplay';
 import type { AuditLogSummary, CopyAuditRecord } from '../engine/auditLogger';
-
 import type {
-  Leader1yStats,
-  AlignedTimelineRow,
-} from '../engine/performanceCurve';
-import type { LeaderTradeReplayStats } from '../engine/tradeReplay';
-import type { AuditLogSummary, CopyAuditRecord } from '../engine/auditLogger';
+  DailyReportData,
+  DailyReportLeaderItem,
+  LeaderCycleStat,
+  PortfolioCycleStat,
+} from '../engine/dailyReport';
 
 export type KeyMode = 'unconfigured' | 'readonly' | 'full';
 
@@ -224,4 +223,24 @@ export interface RawRuntimeLogsResponse {
   lines: string[];
 }
 
+export type {
+  DailyReportData,
+  DailyReportLeaderItem,
+  LeaderCycleStat,
+  PortfolioCycleStat,
+};
+
+export interface DailyReportsResponse {
+  ok: boolean;
+  reports: DailyReportData[];
+  leaderCycles: LeaderCycleStat[];
+  portfolioCycle: PortfolioCycleStat;
+  notifyEnabled: boolean;
+  notifyChannels: {
+    telegram: boolean;
+    webhook: boolean;
+  };
+  hasMasterAddress: boolean;
+  error?: string;
+}
 

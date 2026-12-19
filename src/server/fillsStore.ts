@@ -238,4 +238,9 @@ export class LeaderFillsStore {
       fromCache: false,
     };
   }
+
+  public getCachedFills(address: string): StoredRawFill[] {
+    const cached = this.readDiskCache(address.toLowerCase());
+    return cached?.fills ?? [];
+  }
 }

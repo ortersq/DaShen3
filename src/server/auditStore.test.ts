@@ -70,6 +70,39 @@ test('CopyAuditStore persists audit records and runtime logs across instances', 
       '[2026-12-17 12:00:00.000] line-1',
       '[2026-12-17 12:00:01.000] line-2',
     ]);
+
+    store1.saveDailyReport({
+      id: 'daily-2026-12-18',
+      dateStr: '2026-12-18',
+      createdAtMs: 1766023200000,
+      createdAtStr: '2026-12-18 09:00:00',
+      mode: 'LIVE',
+      uptime: '1小时',
+      account: {
+        configured: true,
+        equity: 2100,
+        upnl: 10,
+        leverage: 0.5,
+        positionCount: 0,
+        notional: 0,
+        positionsSummary: '当前空仓',
+      },
+      leaders: [],
+      stats24h: {
+        totalLeaderFills24h: 0,
+        totalLeaderOpens24h: 0,
+        executedCopiesCount: 0,
+        queuedDustCount: 0,
+        skippedCount: 0,
+        failedCount: 0,
+        totalCopyVolumeUsd: 0,
+        avgSlippageVsLeaderBps: null,
+      },
+      diagnosticConclusion: 'ok',
+    });
+    const loadedReports = store2.getDailyReports();
+    assert.equal(loadedReports.length, 1);
+    assert.equal(loadedReports[0].dateStr, '2026-12-18');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

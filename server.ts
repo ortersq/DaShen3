@@ -309,82 +309,33 @@ async function main() {
     res.send(content);
   });
 
-  app.get('/api/audit_logs', requireAuth, (req, res) => {
+  app.get('/api/daily_reports', requireAuth, async (req, res) => {
     try {
-      const rawDays = Number(req.query.days ?? 0);
-      const data = engine.getCopyAuditLogs({
-        days: Number.isFinite(rawDays) && rawDays > 0 ? rawDays : 0,
-        mode: typeof req.query.mode === 'string' ? req.query.mode : 'all',
-        leader: typeof req.query.leader === 'string' ? req.query.leader : 'all',
-        market: typeof req.query.market === 'string' ? req.query.market : 'all',
-        outcome: typeof req.query.outcome === 'string' ? req.query.outcome : 'all',
-        q: typeof req.query.q === 'string' ? req.query.q : '',
-        page: Number(req.query.page ?? 1) || 1,
-        pageSize: Number(req.query.pageSize ?? 50) || 50,
-      });
+      const sync = req.query.sync !== '0' && req.query.sync !== 'false';
+      const data = await engine.getDailyReportsSnapshot(sync);
       res.json(data);
     } catch (e) {
       res.status(500).json({
         ok: false,
-        error: e instanceof Error ? e.message : '读取跟单对账审计日志失败',
+        error: e instanceof Error ? e.message : '读取每日早报失败',
       });
     }
   });
 
-  app.get('/api/audit_logs/export', requireAuth, (req, res) => {
+  app.post('/api/daily_reports/trigger', requireAuth, async (_req, res) => {
     try {
-      const rawDays = Number(req.query.days ?? 0);
-      const query = {
-        days: Number.isFinite(rawDays) && rawDays > 0 ? rawDays : 0,
-        mode: typeof req.query.mode === 'string' ? req.query.mode : 'all',
-        leader: typeof req.query.leader === 'string' ? req.query.leader : 'all',
-        market: typeof req.query.market === 'string' ? req.query.market : 'all',
-        outcome: typeof req.query.outcome === 'string' ? req.query.outcome : 'all',
-        q: typeof req.query.q === 'string' ? req.query.q : '',
-      };
-      const ts = new Date().toISOString().slice(0, 10);
-      const fmt = String(req.query.format ?? 'csv').toLowerCase();
-      if (fmt === 'jsonl') {
-        const content = engine.exportCopyAuditLogsJsonl(query);
-        res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
-        res.setHeader(
-          'Content-Disposition',
-          `attachment; filename="hl_copy_audit_${ts}.jsonl"`
-        );
-        res.send(content);
-      } else {
-        const csvContent = engine.exportCopyAuditLogsCsv(query);
-        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-        res.setHeader(
-          'Content-Disposition',
-          `attachment; filename="hl_copy_audit_${ts}.csv"`
-        );
-        res.send(csvContent);
-      }
+      const report = await engine.generateAndSendDailyReport(true);
+      const snapshot = await engine.getDailyReportsSnapshot(false);
+      res.json({
+        ...snapshot,
+        report,
+      });
     } catch (e) {
       res.status(500).json({
         ok: false,
-        error: e instanceof Error ? e.message : '导出跟单对账审计失败',
+        error: e instanceof Error ? e.message : '生成与发送早报失败',
       });
     }
-  });
-
-  app.get('/api/logs/raw', requireAuth, (req, res) => {
-    try {
-      const q = typeof req.query.q === 'string' ? req.query.q : '';
-      const limit = Number(req.query.limit ?? 1000) || 1000;
-      res.json(engine.getRawRuntimeLogs({ q, limit }));
-    } catch (e) {
-      res.status(500).json({ error: e instanceof Error ? e.message : '读取运行日志失败' });
-    }
-  });
-
-  app.get('/api/logs/raw/export', requireAuth, (_req, res) => {
-    const content = engine.exportRawRuntimeLogs();
-    const ts = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '_');
-    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="hl_runtime_logs_${ts}.log"`);
-    res.send(content);
   });
 
   // Download standalone Python v6.3 script if user wants it

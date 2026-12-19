@@ -60,13 +60,27 @@ import {
   type CopyAuditRecord,
   type ExtendedFillInput,
 } from '../engine/auditLogger';
+import {
+  buildDailyDiagnosticConclusion,
+  computeLeaderCycleStat,
+  computePortfolioCycleStat,
+  formatDailyReportText,
+  formatTz8Second,
+  isMorning9Am,
+  isOpenFill,
+} from '../engine/dailyReport';
 import type {
   CopyAuditLogsResponse,
+  DailyReportData,
+  DailyReportLeaderItem,
+  DailyReportsResponse,
   DetailedTradeFill,
   DetailedTradesResponse,
+  LeaderCycleStat,
   LeaderFillCoverage,
   LeaderPerformance1yResponse,
   LeaderTradesSummary,
+  PortfolioCycleStat,
   RawRuntimeLogsResponse,
 } from '../types/console';
 
@@ -287,6 +301,9 @@ export class HyperliquidCopyEngine {
   private cleanupTimer: NodeJS.Timeout | null = null;
   private isFlushing = false;
   private isPolling = false;
+  private wsConnecting = false;
+  private lastWsReconnectAttemptMs = 0;
+  private isGeneratingDailyReport = false;
   private started = false;
   private fillsStore = new LeaderFillsStore();
   private auditStore = new CopyAuditStore();
@@ -926,6 +943,9 @@ export class HyperliquidCopyEngine {
   }
 
   private async connectWebSocket(): Promise<void> {
+    if (this.wsConnecting) return;
+    this.wsConnecting = true;
+    this.lastWsReconnectAttemptMs = Date.now();
     await this.disconnectWebSocket();
     try {
       if (typeof globalThis.WebSocket === 'undefined') {
@@ -970,7 +990,15 @@ export class HyperliquidCopyEngine {
     } catch (e) {
       this.wsConnected = false;
       this.logMsg(`WebSocket 连接异常（已启用 12s REST 轮询兜底）: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      this.wsConnecting = false;
     }
+  }
+
+  private async ensureWebSocketHealthy(): Promise<void> {
+    if (!this.masterAddress || this.wsConnected || this.wsConnecting) return;
+    if (Date.now() - this.lastWsReconnectAttemptMs < 60_000) return;
+    await this.connectWebSocket();
   }
 
   private setupSchedulers(): void {
@@ -992,6 +1020,7 @@ export class HyperliquidCopyEngine {
 
     this.cleanupTimer = setInterval(() => {
       this.cleanupSeenAndOldTids();
+      void this.ensureWebSocketHealthy();
       void this.checkDailyHeartbeat();
     }, 60000);
   }
@@ -1295,7 +1324,21 @@ export class HyperliquidCopyEngine {
 
           const dayEntry = port.find(([k]) => k === 'day')?.[1];
           const avHist = dayEntry?.accountValueHistory ?? [];
-          const liveEq = avHist.length > 0 ? Number(avHist[avHist.length - 1][1] ?? 0) : null;
+          let liveEq = avHist.length > 0 ? Number(avHist[avHist.length - 1][1] ?? 0) : null;
+          if (liveEq === null || liveEq <= 0) {
+            const allTimeEntry = port.find(([k]) => k === 'allTime')?.[1];
+            const allHist = allTimeEntry?.accountValueHistory ?? [];
+            if (allHist.length > 0) {
+              liveEq = Number(allHist[allHist.length - 1][1] ?? 0);
+            }
+          }
+          if (liveEq === null || liveEq <= 0) {
+            const mainMsAv = Number(mainState?.marginSummary?.accountValue ?? 0);
+            const xyzMsAv = Number(xyzState?.marginSummary?.accountValue ?? 0);
+            if (mainMsAv + xyzMsAv > 0) {
+              liveEq = mainMsAv + xyzMsAv;
+            }
+          }
           this.leaderLiveEquities[addr] = liveEq;
 
           if (liveEq !== null && liveEq > 0 && cfg.initEquity <= 0) {
@@ -2643,7 +2686,11 @@ export class HyperliquidCopyEngine {
       const outcomes: boolean[] = [];
       for (const addr of this.getAllTrackedAddresses()) {
         try {
-          const fills = await this.infoClient.userFillsByTime({ user: addr, startTime: pollFrom });
+          const fills = await this.infoClient.userFillsByTime({
+            user: addr,
+            startTime: pollFrom,
+            aggregateByTime: false,
+          });
           if (!Array.isArray(fills)) {
             outcomes.push(false);
             continue;
@@ -2682,25 +2729,233 @@ export class HyperliquidCopyEngine {
     this.saveState();
   }
 
-  private async checkDailyHeartbeat(): Promise<void> {
-    if (!this.masterAddress || !this.hasNotifyConfigured()) return;
-    const nowStr = new Date().toLocaleString('en-CA', {
-      timeZone: 'Asia/Shanghai',
-      hour12: false,
+  private async getSyncedLeaderFillsMap(maxWaitFreshMs = 120_000): Promise<Map<string, StoredRawFill[]>> {
+    const ordered = this.getOrderedLeaders();
+    const entries = await Promise.all(
+      ordered.map(async (cfg) => {
+        try {
+          const synced = await this.fillsStore.syncLeaderFullFills(this.infoClient, cfg.address, {
+            maxWaitFreshMs,
+          });
+          return [cfg.address, synced.fills] as const;
+        } catch {
+          return [cfg.address, this.fillsStore.getCachedFills(cfg.address)] as const;
+        }
+      })
+    );
+    return new Map(entries);
+  }
+
+  private buildCycleStatsFromMap(
+    fillsByLeader: Map<string, StoredRawFill[]>,
+    nowMs = Date.now()
+  ): {
+    leaderCycles: LeaderCycleStat[];
+    portfolioCycle: PortfolioCycleStat;
+  } {
+    const ordered = this.getOrderedLeaders();
+    const leaderCycles: LeaderCycleStat[] = [];
+    const fillsList: StoredRawFill[][] = [];
+    for (const cfg of ordered) {
+      const fills = fillsByLeader.get(cfg.address) ?? [];
+      fillsList.push(fills);
+      leaderCycles.push(computeLeaderCycleStat(cfg.address, cfg.name, fills, nowMs));
+    }
+    const portfolioCycle = computePortfolioCycleStat(fillsList, nowMs);
+    return { leaderCycles, portfolioCycle };
+  }
+
+  public async getDailyReportsSnapshot(ensureSynced = true): Promise<DailyReportsResponse> {
+    const nowMs = Date.now();
+    const fillsMap = ensureSynced
+      ? await this.getSyncedLeaderFillsMap(180_000)
+      : new Map(
+          this.getOrderedLeaders().map((cfg) => [
+            cfg.address,
+            this.fillsStore.getCachedFills(cfg.address),
+          ])
+        );
+    const { leaderCycles, portfolioCycle } = this.buildCycleStatsFromMap(fillsMap, nowMs);
+    return {
+      ok: true,
+      reports: this.auditStore.getDailyReports(),
+      leaderCycles,
+      portfolioCycle,
+      notifyEnabled: this.hasNotifyConfigured(),
+      notifyChannels: {
+        telegram: Boolean(this.tgBotToken && this.tgChatId),
+        webhook: Boolean(this.notifyWebhookUrl),
+      },
+      hasMasterAddress: Boolean(this.masterAddress),
+    };
+  }
+
+  public async generateAndSendDailyReport(manualTrigger = false): Promise<DailyReportData> {
+    const now = new Date();
+    const nowMs = now.getTime();
+    const { datePart } = isMorning9Am(now, 'Asia/Shanghai');
+
+    if (this.masterAddress) {
+      await this.refreshAll(false).catch(() => undefined);
+    } else {
+      await this.refreshLeadersPublicData(0).catch(() => undefined);
+    }
+
+    const fillsMap = await this.getSyncedLeaderFillsMap(manualTrigger ? 30_000 : 120_000);
+    const dayAgoMs = nowMs - 86_400_000;
+
+    let totalLeaderFills24h = 0;
+    let totalLeaderOpens24h = 0;
+
+    const leaderItems: DailyReportLeaderItem[] = this.getOrderedLeaders().map((cfg) => {
+      const addr = cfg.address;
+      const allFills = fillsMap.get(addr) ?? [];
+      const cycleStat = computeLeaderCycleStat(addr, cfg.name, allFills, nowMs);
+      const fills24h = allFills.filter((f) => f.time >= dayAgoMs);
+      const opensPast24h = fills24h.filter((f) => isOpenFill(f)).length;
+      const closesPast24h = fills24h.length - opensPast24h;
+
+      totalLeaderFills24h += fills24h.length;
+      totalLeaderOpens24h += opensPast24h;
+
+      const positions = this.leaderOnchainPositions[addr] ?? [];
+      const positionsDesc =
+        positions.length > 0
+          ? positions
+              .slice(0, 4)
+              .map((p) => `${p.coin}${p.side}($${Math.round(p.notional)})`)
+              .join(', ') + (positions.length > 4 ? ` 等${positions.length}个` : '')
+          : '空仓';
+
+      return {
+        address: addr,
+        name: cfg.name,
+        weightPct: this.liveWeights[addr] ?? cfg.triWeight,
+        liveEquity: this.leaderLiveEquities[addr] ?? null,
+        inflow24h: this.leaderInflow24h[addr] ?? null,
+        tradesPast24h: fills24h.length,
+        opensPast24h,
+        closesPast24h,
+        daysSinceLastOpen: cycleStat.daysSinceLastOpen,
+        lastOpenTimeStr: cycleStat.lastOpenTimeStr,
+        positionsDesc,
+      };
     });
-    const [datePart, timePart] = nowStr.split(',').map((s) => s.trim());
-    const hour = Number((timePart ?? '0').split(':')[0]);
-    if (hour === 9 && this.state.lastHeartbeatDate !== datePart) {
-      const { equity, notional } = await this.refreshMySnapshot(false);
-      await this.sendPhoneNotify(
-        `[跟单早报 ${datePart}]\n模式: ${this.dryRun ? '模拟' : '实盘'} | ${this.autoModeDesc}\n净值: $${equity.toFixed(
-          2
-        )} | 浮盈: $${(this.accountSnapshot.upnl ?? 0).toFixed(2)}\n持仓数: ${
-          this.accountSnapshot.positions.length
-        } | 总敞口: $${notional.toFixed(2)}`
-      );
+
+    const audit24h = filterAuditRecords(this.auditStore.getAllRecords(), { days: 1 }, nowMs);
+    const auditSummary = summarizeAuditRecords(audit24h);
+    const stats24h: DailyReportData['stats24h'] = {
+      totalLeaderFills24h,
+      totalLeaderOpens24h,
+      executedCopiesCount: auditSummary.executedCount,
+      queuedDustCount: auditSummary.queuedDustCount,
+      skippedCount: auditSummary.skippedCount,
+      failedCount: auditSummary.failedCount,
+      totalCopyVolumeUsd: auditSummary.totalMyCopyVolumeUsd,
+      avgSlippageVsLeaderBps: auditSummary.avgSlippageVsLeaderBps,
+    };
+
+    const mode: DailyReportData['mode'] = !this.masterAddress
+      ? 'UNCONFIGURED'
+      : this.dryRun
+        ? 'DRY_RUN'
+        : 'LIVE';
+
+    const myPositionsSummary =
+      this.accountSnapshot.positions.length > 0
+        ? this.accountSnapshot.positions
+            .slice(0, 5)
+            .map((p) => `${p.coin}${p.side} ${p.szi} ($${Math.round(p.notional)})`)
+            .join(', ')
+        : '当前空仓';
+
+    const secs = Math.floor((nowMs - this.startTimeMs) / 1000);
+    const d = Math.floor(secs / 86400);
+    const h = Math.floor((secs % 86400) / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    const uptime = d > 0 ? `${d}天 ${h}小时 ${m}分` : `${h}小时 ${m}分`;
+
+    const diagnosticConclusion = buildDailyDiagnosticConclusion({
+      mode,
+      wsConnected: this.wsConnected,
+      leaders: leaderItems,
+      stats24h,
+    });
+
+    const hasTg = Boolean(this.tgBotToken && this.tgChatId);
+    const hasWebhook = Boolean(this.notifyWebhookUrl);
+
+    const report: DailyReportData = {
+      id: manualTrigger ? `manual-${nowMs}` : `daily-${datePart}`,
+      dateStr: datePart,
+      createdAtMs: nowMs,
+      createdAtStr: formatTz8Second(nowMs),
+      mode,
+      uptime,
+      account: {
+        configured: this.accountSnapshot.configured,
+        equity: this.accountSnapshot.equity,
+        upnl: this.accountSnapshot.upnl,
+        leverage: this.accountSnapshot.leverage,
+        positionCount: this.accountSnapshot.positions.length,
+        notional: this.accountSnapshot.notional,
+        positionsSummary: myPositionsSummary,
+      },
+      leaders: leaderItems,
+      stats24h,
+      diagnosticConclusion,
+      notifiedChannels: {
+        telegram: hasTg,
+        webhook: hasWebhook,
+        message:
+          hasTg || hasWebhook
+            ? '已推送至配置的外部通知通道，并存档至运行日志早报页'
+            : '已生成并存档至“运行日志 -> 每日早报”；未配置 Telegram/Webhook 外部推送',
+      },
+    };
+
+    this.auditStore.saveDailyReport(report);
+
+    const text = formatDailyReportText(report);
+    if (hasTg || hasWebhook) {
+      await this.sendPhoneNotify(text);
+    }
+
+    if (!manualTrigger) {
       this.state.lastHeartbeatDate = datePart;
       this.saveState();
+    }
+
+    this.logMsg(
+      `[${manualTrigger ? '手动早报' : '每日09:00早报'}] ${datePart} | 24h巨鲸成交${totalLeaderFills24h}笔(开仓${totalLeaderOpens24h}) | 我方成交${stats24h.executedCopiesCount}次 | ${
+        hasTg || hasWebhook ? '已推送通知并存档' : '已存档(未配置外部通知)'
+      }`
+    );
+
+    return report;
+  }
+
+  private async checkDailyHeartbeat(): Promise<void> {
+    if (this.isGeneratingDailyReport) return;
+    const now = new Date();
+    const { is9Am, datePart } = isMorning9Am(now, 'Asia/Shanghai');
+    if (!is9Am) return;
+    if (this.state.lastHeartbeatDate === datePart) return;
+    const alreadySavedToday = this.auditStore
+      .getDailyReports()
+      .some((r) => r.id === `daily-${datePart}`);
+    if (alreadySavedToday) {
+      this.state.lastHeartbeatDate = datePart;
+      return;
+    }
+
+    this.isGeneratingDailyReport = true;
+    try {
+      await this.generateAndSendDailyReport(false);
+    } catch (e) {
+      this.logMsg(`[每日早报异常] ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      this.isGeneratingDailyReport = false;
     }
   }
 

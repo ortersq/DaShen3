@@ -1,18 +1,24 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  Bell,
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   Download,
   ExternalLink,
   RefreshCw,
   Search,
+  Send,
 } from 'lucide-react';
 import type { CopyAuditOutcome, CopyAuditRecord } from '../engine/auditLogger';
+import { formatDailyReportText } from '../engine/dailyReport';
 import type {
   ConsoleStatus,
   CopyAuditLogsResponse,
+  DailyReportData,
+  DailyReportsResponse,
   RawRuntimeLogsResponse,
 } from '../types/console';
 import { fmtSignedUsd, fmtUsd } from '../utils/format';
@@ -23,7 +29,7 @@ interface LogsViewProps {
   status: ConsoleStatus;
 }
 
-type LogsSubTab = 'audit' | 'raw';
+type LogsSubTab = 'audit' | 'raw' | 'daily';
 
 const OUTCOME_LABEL: Record<CopyAuditOutcome, string> = {
   FILLED: '实盘成交',
@@ -54,6 +60,11 @@ function fmtNum(v: number, maxDec = 6): string {
   return Number(v.toFixed(maxDec)).toString();
 }
 
+function fmtHoursDays(hours: number | null, days: number | null): string {
+  if (hours === null || days === null) return '--';
+  return `${hours.toFixed(1)} 小时 (${days.toFixed(2)} 天)`;
+}
+
 export function LogsView({ token, logs, status }: LogsViewProps) {
   const [subTab, setSubTab] = useState<LogsSubTab>('audit');
 
@@ -78,6 +89,13 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
   const [rawLoading, setRawLoading] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
   const [copiedReport, setCopiedReport] = useState(false);
+
+  // Daily 09:00 AM Report & Open-Cycle Diagnostics state
+  const [dailyData, setDailyData] = useState<DailyReportsResponse | null>(null);
+  const [dailyLoading, setDailyLoading] = useState(false);
+  const [dailyTriggering, setDailyTriggering] = useState(false);
+  const [dailyError, setDailyError] = useState<string | null>(null);
+  const [dailyNotice, setDailyNotice] = useState<string | null>(null);
 
   const fetchAuditLogs = useCallback(async () => {
     if (!token) return;
@@ -131,6 +149,58 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
     }
   }, [token, rawQuery, rawLimit]);
 
+  const fetchDailyReports = useCallback(
+    async (sync = true) => {
+      if (!token) return;
+      setDailyLoading(true);
+      setDailyError(null);
+      try {
+        const res = await fetch(`/api/daily_reports?sync=${sync ? '1' : '0'}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) {
+          const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errJson.error ?? `加载早报失败 (${res.status})`);
+        }
+        const json = (await res.json()) as DailyReportsResponse;
+        setDailyData(json);
+      } catch (e) {
+        setDailyError(e instanceof Error ? e.message : '读取每日早报与开仓周期数据失败');
+      } finally {
+        setDailyLoading(false);
+      }
+    },
+    [token]
+  );
+
+  async function handleTriggerDailyReport() {
+    if (!token || dailyTriggering) return;
+    setDailyTriggering(true);
+    setDailyError(null);
+    setDailyNotice(null);
+    try {
+      const res = await fetch('/api/daily_reports/trigger', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const json = (await res.json().catch(() => ({}))) as DailyReportsResponse & {
+        report?: DailyReportData;
+      };
+      if (!res.ok) {
+        throw new Error(json.error ?? `生成早报失败 (${res.status})`);
+      }
+      setDailyData(json);
+      setDailyNotice(
+        json.report?.notifiedChannels?.message ??
+          '已立即生成最新诊断早报并存档（若已配置 Telegram/Webhook 将同步推送）'
+      );
+    } catch (e) {
+      setDailyError(e instanceof Error ? e.message : '生成每日早报失败');
+    } finally {
+      setDailyTriggering(false);
+    }
+  }
+
   useEffect(() => {
     if (subTab !== 'audit') return;
     const t = setTimeout(() => {
@@ -139,7 +209,6 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
     return () => clearTimeout(t);
   }, [subTab, fetchAuditLogs, auditSearch]);
 
-  // Keep audit list gently refreshed when live fills stream in
   useEffect(() => {
     if (subTab !== 'audit' || !token) return;
     const timer = setInterval(() => {
@@ -155,6 +224,11 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
     }, rawQuery.trim() ? 180 : 0);
     return () => clearTimeout(t);
   }, [subTab, fetchRawLogs, rawQuery, logs.length]);
+
+  useEffect(() => {
+    if (subTab !== 'daily') return;
+    void fetchDailyReports(true);
+  }, [subTab, fetchDailyReports]);
 
   async function copyText(text: string, id: string) {
     try {
@@ -292,14 +366,14 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
           <div>
             <h2 className="text-base font-semibold text-white">跟单对账审计与持久化运行日志</h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              毫秒级持久化记录每笔链上大神触发成交（tid/oid/VWAP）、比例计算、蓄水池攒单、风控拦截与我方实际滑点/延迟，直接导出 CSV 与链上记录逐笔比对
+              毫秒级持久化记录每笔链上大神触发成交（tid/oid/VWAP）、比例计算、蓄水池攒单、风控拦截与每日早 09:00 定时诊断早报
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => void handleCopyReport()}
-              className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+              className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white inline-flex items-center gap-1.5 whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
             >
               {copiedReport ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
               {copiedReport ? '已复制比对报告' : '一键复制排查比对报告'}
@@ -312,14 +386,14 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
           <div
             role="tablist"
             aria-label="日志视图切换"
-            className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#090d14] border border-white/10"
+            className="inline-flex flex-wrap items-center gap-1 p-1 rounded-lg bg-[#090d14] border border-white/10"
           >
             <button
               type="button"
               role="tab"
               aria-selected={subTab === 'audit'}
               onClick={() => setSubTab('audit')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                 subTab === 'audit'
                   ? 'bg-blue-600 text-white'
                   : 'text-slate-400 hover:text-slate-100'
@@ -332,13 +406,26 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
               role="tab"
               aria-selected={subTab === 'raw'}
               onClick={() => setSubTab('raw')}
-              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                 subTab === 'raw'
                   ? 'bg-blue-600 text-white'
                   : 'text-slate-400 hover:text-slate-100'
               }`}
             >
               服务端完整运行文本日志 ({rawData?.totalLines ?? logs.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subTab === 'daily'}
+              onClick={() => setSubTab('daily')}
+              className={`px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                subTab === 'daily'
+                  ? 'bg-blue-600 text-white'
+                  : 'text-slate-400 hover:text-slate-100'
+              }`}
+            >
+              每日早报 (09:00){dailyData ? ` (${dailyData.reports.length})` : ''}
             </button>
           </div>
 
@@ -347,7 +434,7 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
               <button
                 type="button"
                 onClick={() => void fetchAuditLogs()}
-                className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${auditLoading ? 'animate-spin' : ''}`} />
                 刷新
@@ -356,7 +443,7 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
                 type="button"
                 onClick={() => void handleExportAudit('csv')}
                 disabled={!auditData || auditData.filteredTotalRecords === 0}
-                className="px-3 py-1.5 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 disabled:opacity-40 text-xs font-semibold text-white inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                className="px-3 py-1.5 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 disabled:opacity-40 text-xs font-semibold text-white inline-flex items-center gap-1.5 whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
               >
                 <Download className="w-3.5 h-3.5" />
                 导出对账 CSV
@@ -365,18 +452,18 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
                 type="button"
                 onClick={() => void handleExportAudit('jsonl')}
                 disabled={!auditData || auditData.filteredTotalRecords === 0}
-                className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 disabled:opacity-40 border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 disabled:opacity-40 border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <Download className="w-3.5 h-3.5" />
                 导出原始 JSONL
               </button>
             </div>
-          ) : (
+          ) : subTab === 'raw' ? (
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => void fetchRawLogs()}
-                className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${rawLoading ? 'animate-spin' : ''}`} />
                 刷新日志
@@ -384,10 +471,30 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
               <button
                 type="button"
                 onClick={() => void handleDownloadRawLogs()}
-                className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 <Download className="w-3.5 h-3.5" />
                 下载全部持久化日志 (.log)
+              </button>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void fetchDailyReports(true)}
+                className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${dailyLoading ? 'animate-spin' : ''}`} />
+                同步链上周期
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleTriggerDailyReport()}
+                disabled={dailyTriggering}
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white inline-flex items-center gap-1.5 whitespace-nowrap transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+              >
+                <Send className="w-3.5 h-3.5" />
+                {dailyTriggering ? '生成并推送中...' : '立即生成并发送早报'}
               </button>
             </div>
           )}
@@ -549,14 +656,14 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
               <table className="w-full text-left border-collapse text-xs">
                 <thead className="bg-[#090d14] text-slate-400 border-b border-white/10">
                   <tr>
-                    <th className="py-2.5 px-3 font-medium whitespace-nowrap">序号/时间(UTC+8)</th>
-                    <th className="py-2.5 px-3 font-medium whitespace-nowrap">大神 · 币种 · 模式</th>
-                    <th className="py-2.5 px-3 font-medium whitespace-nowrap">大神链上触发</th>
-                    <th className="py-2.5 px-3 font-medium whitespace-nowrap">比例 & 仓位演变</th>
-                    <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">
+                    <th className="py-2.5 px-2 font-medium whitespace-nowrap">序号/时间(UTC+8)</th>
+                    <th className="py-2.5 px-2 font-medium whitespace-nowrap">大神 · 币种 · 模式</th>
+                    <th className="py-2.5 px-2 font-medium whitespace-nowrap">大神链上触发</th>
+                    <th className="py-2.5 px-2 font-medium whitespace-nowrap">比例 & 仓位演变</th>
+                    <th className="py-2.5 px-2 font-medium text-right whitespace-nowrap">
                       我方执行 / 滑点对比
                     </th>
-                    <th className="py-2.5 px-3 font-medium whitespace-nowrap">结果与明细原因</th>
+                    <th className="py-2.5 px-2 font-medium whitespace-nowrap">结果与明细原因</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-white/8">
@@ -607,7 +714,7 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
                     type="button"
                     disabled={currentPageSafe <= 1}
                     onClick={() => setPage(1)}
-                    className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 disabled:opacity-40 text-slate-200"
+                    className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 disabled:opacity-40 text-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                   >
                     首页
                   </button>
@@ -615,7 +722,7 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
                     type="button"
                     disabled={currentPageSafe <= 1}
                     onClick={() => setPage((p) => Math.max(1, p - 1))}
-                    className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 disabled:opacity-40 text-slate-200"
+                    className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 disabled:opacity-40 text-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                   >
                     上一页
                   </button>
@@ -626,7 +733,7 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
                     type="button"
                     disabled={currentPageSafe >= totalPages}
                     onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                    className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 disabled:opacity-40 text-slate-200"
+                    className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 disabled:opacity-40 text-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                   >
                     下一页
                   </button>
@@ -634,7 +741,7 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
                     type="button"
                     disabled={currentPageSafe >= totalPages}
                     onClick={() => setPage(totalPages)}
-                    className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 disabled:opacity-40 text-slate-200"
+                    className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 disabled:opacity-40 text-slate-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                   >
                     末页
                   </button>
@@ -643,7 +750,7 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
             )}
           </section>
         </>
-      ) : (
+      ) : subTab === 'raw' ? (
         /* Persistent Runtime Raw Logs Sub-Tab */
         <section className="bg-[#101622] border border-white/10 rounded-xl p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -686,7 +793,288 @@ export function LogsView({ token, logs, status }: LogsViewProps) {
 
           <RawLogBox lines={rawDisplayLines} autoScroll={autoScroll} />
         </section>
+      ) : (
+        <DailyReportsSubView
+          data={dailyData}
+          loading={dailyLoading}
+          error={dailyError}
+          notice={dailyNotice}
+          copiedId={copiedId}
+          onCopy={(text, id) => void copyText(text, id)}
+        />
       )}
+    </div>
+  );
+}
+
+interface DailyReportsSubViewProps {
+  data: DailyReportsResponse | null;
+  loading: boolean;
+  error: string | null;
+  notice: string | null;
+  copiedId: string | null;
+  onCopy: (text: string, id: string) => void;
+}
+
+function DailyReportsSubView({
+  data,
+  loading,
+  error,
+  notice,
+  copiedId,
+  onCopy,
+}: DailyReportsSubViewProps) {
+  const reports = data?.reports ?? [];
+  const latestReport = reports[0] ?? null;
+  const port = data?.portfolioCycle;
+  const leaderCycles = data?.leaderCycles ?? [];
+  const hasChannel = Boolean(data?.notifyChannels?.telegram || data?.notifyChannels?.webhook);
+
+  return (
+    <div className="space-y-5">
+      {error && (
+        <div
+          role="alert"
+          className="px-4 py-3 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-300"
+        >
+          {error}
+        </div>
+      )}
+
+      {notice && (
+        <div
+          role="status"
+          className="px-4 py-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-300"
+        >
+          {notice}
+        </div>
+      )}
+
+      {/* Schedule + Push Channel Summary Banner */}
+      <section className="bg-[#101622] border border-white/10 rounded-xl p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Clock className="w-4 h-4 text-blue-400 shrink-0" />
+            <span>每日早 09:00 (UTC+8) 自动汇报与开仓周期诊断</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <span className="inline-flex items-center gap-1.5 text-slate-300">
+              <Bell className="w-3.5 h-3.5 text-amber-300" />
+              Telegram:{' '}
+              <strong className={data?.notifyChannels?.telegram ? 'text-emerald-400' : 'text-slate-400'}>
+                {data?.notifyChannels?.telegram ? '已绑定' : '未配置'}
+              </strong>
+            </span>
+            <span className="text-slate-600">·</span>
+            <span className="text-slate-300">
+              Webhook / Bark / 钉钉:{' '}
+              <strong className={data?.notifyChannels?.webhook ? 'text-emerald-400' : 'text-slate-400'}>
+                {data?.notifyChannels?.webhook ? '已绑定' : '未配置'}
+              </strong>
+            </span>
+          </div>
+        </div>
+        <p className="text-xs text-slate-400 leading-relaxed">
+          系统每天北京时间 09:00 自动汇总账户净值、4 位大神过去 24h 链上开/平仓动态、距离上次开仓天数与系统对账状态，生成早报存档到本页；
+          {hasChannel
+            ? '同时自动推送到您已绑定的手机通知通道。'
+            : '如需推送到手机（Telegram / Bark / 钉钉 / 企业微信 / 飞书），请在总览页「钱包与参数设置」中填入 Bot Token 或 Webhook。'}
+        </p>
+      </section>
+
+      {/* Real-time On-Chain Open Cycle Statistics */}
+      <section className="bg-[#101622] border border-white/10 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-white">
+              大神链上开仓周期实测（全组合 vs 每位巨鲸）
+            </h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              直接基于 Hyperliquid 链上全量成交记录按 5 分钟开仓波次聚类统计，用于判断“近期未开仓”是否属于大神正常观望周期
+            </p>
+          </div>
+          {port && (
+            <div className="text-xs font-mono tabular-nums text-blue-300">
+              组合总开仓波次 {port.openClustersCount} 次 · 最近组合开仓{' '}
+              {port.daysSinceLastOpen !== null ? `${port.daysSinceLastOpen.toFixed(1)} 天前` : '--'}
+            </div>
+          )}
+        </div>
+
+        {/* Portfolio Summary Row */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="bg-[#090d14] border border-white/8 rounded-lg p-3.5 space-y-1">
+            <div className="text-[11px] text-slate-400">组合平均开仓周期</div>
+            <div className="text-base font-semibold text-white font-mono tabular-nums">
+              {port ? fmtHoursDays(port.avgIntervalHours, port.avgIntervalDays) : loading ? '计算中...' : '--'}
+            </div>
+            <div className="text-[11px] text-slate-500">4 位大神任意 1 位发新仓即计入</div>
+          </div>
+
+          <div className="bg-[#090d14] border border-white/8 rounded-lg p-3.5 space-y-1">
+            <div className="text-[11px] text-slate-400">组合中位开仓周期</div>
+            <div className="text-base font-semibold text-emerald-400 font-mono tabular-nums">
+              {port ? fmtHoursDays(port.medIntervalHours, port.medIntervalDays) : '--'}
+            </div>
+            <div className="text-[11px] text-slate-500">活跃波段时的典型间隔</div>
+          </div>
+
+          <div className="bg-[#090d14] border border-white/8 rounded-lg p-3.5 space-y-1">
+            <div className="text-[11px] text-slate-400">组合历史最大空窗期</div>
+            <div className="text-base font-semibold text-amber-300 font-mono tabular-nums">
+              {port ? fmtHoursDays(port.maxIntervalHours, port.maxIntervalDays) : '--'}
+            </div>
+            <div className="text-[11px] text-slate-500">4 人同时最长不开仓极值</div>
+          </div>
+
+          <div className="bg-[#090d14] border border-white/8 rounded-lg p-3.5 space-y-1">
+            <div className="text-[11px] text-slate-400">距离最近一次链上开仓</div>
+            <div className="text-base font-semibold text-sky-400 font-mono tabular-nums">
+              {port ? fmtHoursDays(port.hoursSinceLastOpen, port.daysSinceLastOpen) : '--'}
+            </div>
+            <div className="text-[11px] text-slate-500 font-mono">
+              {port?.lastOpenTimeStr ?? '--'}
+            </div>
+          </div>
+        </div>
+
+        {/* Per-Leader Cycle Table */}
+        <div className="overflow-x-auto border border-white/10 rounded-lg">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead className="bg-[#090d14] text-slate-400 border-b border-white/10">
+              <tr>
+                <th className="py-2.5 px-3 font-medium whitespace-nowrap">大神名称</th>
+                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">样本填单/开仓波次</th>
+                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">平均开仓周期</th>
+                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">中位开仓周期</th>
+                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">历史最长空窗</th>
+                <th className="py-2.5 px-3 font-medium text-right whitespace-nowrap">最近开仓距今</th>
+                <th className="py-2.5 px-3 font-medium whitespace-nowrap">最近链上成交(含平仓)</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/8 font-mono tabular-nums">
+              {leaderCycles.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-8 text-center text-slate-400 font-sans">
+                    {loading ? '正在从 Hyperliquid 同步大神历史成交计算开仓周期...' : '暂无开仓周期数据'}
+                  </td>
+                </tr>
+              ) : (
+                leaderCycles.map((lc) => (
+                  <tr key={lc.address} className="hover:bg-white/[0.02]">
+                    <td className="py-2.5 px-3 font-sans font-medium text-white whitespace-nowrap">
+                      {lc.name}
+                    </td>
+                    <td className="py-2.5 px-3 text-right text-slate-300 whitespace-nowrap">
+                      {lc.totalFills} 笔 · {lc.openClustersCount} 波
+                    </td>
+                    <td className="py-2.5 px-3 text-right text-slate-200 whitespace-nowrap">
+                      {fmtHoursDays(lc.avgIntervalHours, lc.avgIntervalDays)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right text-emerald-400 whitespace-nowrap">
+                      {fmtHoursDays(lc.medIntervalHours, lc.medIntervalDays)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right text-amber-300 whitespace-nowrap">
+                      {fmtHoursDays(lc.maxIntervalHours, lc.maxIntervalDays)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                      <span
+                        className={
+                          (lc.daysSinceLastOpen ?? 0) >= 5 ? 'text-amber-300 font-semibold' : 'text-sky-400'
+                        }
+                      >
+                        {lc.daysSinceLastOpen !== null ? `${lc.daysSinceLastOpen.toFixed(1)} 天前` : '--'}
+                      </span>
+                      <div className="text-[11px] text-slate-500">
+                        {lc.lastOpenTimeStr ?? '--'}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">
+                      {lc.daysSinceLastFill !== null ? `${lc.daysSinceLastFill.toFixed(1)} 天前` : '--'}
+                      <div className="text-[11px] text-slate-500">{lc.lastFillTimeStr ?? '--'}</div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Latest Report Card */}
+      <section className="bg-[#101622] border border-white/10 rounded-xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-semibold text-white">最新早报详情与诊断结论</h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              {latestReport
+                ? `报告编号 ${latestReport.id} · 生成于 ${latestReport.createdAtStr} (UTC+8)`
+                : '尚未产生早报记录，可点击上方「立即生成并发送早报」测试'}
+            </p>
+          </div>
+          {latestReport && (
+            <button
+              type="button"
+              onClick={() => onCopy(formatDailyReportText(latestReport), `daily-${latestReport.id}`)}
+              className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+            >
+              {copiedId === `daily-${latestReport.id}` ? (
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+              {copiedId === `daily-${latestReport.id}` ? '已复制文本早报' : '复制发送格式文本'}
+            </button>
+          )}
+        </div>
+
+        {latestReport ? (
+          <div className="space-y-4">
+            <div className="rounded-lg bg-[#090d14] border border-blue-500/25 p-4 text-xs text-slate-200 leading-relaxed">
+              <div className="font-semibold text-blue-300 mb-1">诊断结论</div>
+              <div>{latestReport.diagnosticConclusion}</div>
+            </div>
+
+            <pre className="bg-[#070a10] border border-white/10 rounded-lg p-4 text-xs font-mono text-slate-300 whitespace-pre-wrap leading-relaxed select-text">
+              {formatDailyReportText(latestReport)}
+            </pre>
+
+            {reports.length > 1 && (
+              <div className="space-y-2 pt-2 border-t border-white/8">
+                <div className="text-xs font-medium text-slate-400">
+                  历史早报归档（最近 {reports.length - 1} 期）
+                </div>
+                <div className="divide-y divide-white/8 border border-white/10 rounded-lg">
+                  {reports.slice(1, 15).map((rep) => (
+                    <div
+                      key={rep.id}
+                      className="p-3 flex flex-wrap items-center justify-between gap-2 text-xs hover:bg-white/[0.02]"
+                    >
+                      <div className="space-y-0.5">
+                        <div className="font-mono text-slate-200">
+                          {rep.createdAtStr} · [{rep.mode}] · 24h巨鲸开仓 {rep.stats24h.totalLeaderOpens24h}次 · 跟单 {rep.stats24h.executedCopiesCount}次
+                        </div>
+                        <div className="text-[11px] text-slate-400">{rep.diagnosticConclusion}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onCopy(formatDailyReportText(rep), `daily-${rep.id}`)}
+                        className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-slate-300 shrink-0"
+                      >
+                        {copiedId === `daily-${rep.id}` ? '已复制' : '复制全文'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="py-10 text-center text-xs text-slate-400">
+            系统将在每日 09:00 (UTC+8) 自动生成第一份晨报，也可立即点击右上角按钮测试生成。
+          </div>
+        )}
+      </section>
     </div>
   );
 }
@@ -718,13 +1106,13 @@ function AuditRowGroup({
   return (
     <>
       <tr className="hover:bg-white/[0.03] transition-colors align-top">
-        <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">
+        <td className="py-2.5 px-2 font-mono tabular-nums whitespace-nowrap">
           <button
             type="button"
             onClick={onToggle}
             aria-expanded={isExpanded}
             aria-label={`展开审计 #${r.seq} 详情`}
-            className="inline-flex items-start gap-1.5 text-left text-slate-200 hover:text-white"
+            className="inline-flex items-start gap-1.5 text-left text-slate-200 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded"
           >
             {isExpanded ? (
               <ChevronDown className="w-3.5 h-3.5 mt-0.5 text-blue-400 shrink-0" />
@@ -733,7 +1121,7 @@ function AuditRowGroup({
             )}
             <div>
               <div className="text-slate-100">
-                #{r.seq} · {r.createdAtStr.slice(5)}
+                #{r.seq} · {r.createdAtStr.slice(5, 19)}
               </div>
               <div className="text-[11px] text-slate-400 mt-0.5">
                 延迟 {r.latencyMs !== null ? `${r.latencyMs}ms` : '--'}
@@ -743,23 +1131,27 @@ function AuditRowGroup({
           </button>
         </td>
 
-        <td className="py-2.5 px-3 whitespace-nowrap">
-          <div className="font-medium text-white">
-            {r.leaderName} · <span className="font-mono text-blue-300">{r.coin}</span>
+        <td className="py-2.5 px-2 whitespace-nowrap max-w-[190px]">
+          <div className="font-medium text-white flex items-center gap-1">
+            <span className="truncate" title={r.leaderName}>
+              {r.leaderName}
+            </span>
+            <span className="text-slate-500 shrink-0">·</span>
+            <span className="font-mono text-blue-300 shrink-0">{r.coin}</span>
           </div>
-          <div className="text-[11px] text-slate-400 mt-0.5 font-mono">
+          <div className="text-[11px] text-slate-400 mt-0.5 font-mono truncate">
             {r.mode} · {r.category} · {r.myActionLabel}
           </div>
         </td>
 
-        <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">
+        <td className="py-2.5 px-2 font-mono tabular-nums whitespace-nowrap max-w-[205px]">
           {r.leaderFillCount > 0 ? (
             <>
-              <div className="text-slate-200">
+              <div className="text-slate-200 truncate">
                 {r.leaderFillCount}笔 · 净 {r.leaderNetSz >= 0 ? '+' : ''}
                 {fmtNum(r.leaderNetSz)} @ ${fmtNum(r.leaderVwapPx, 4)}
               </div>
-              <div className="text-[11px] text-slate-400 mt-0.5">
+              <div className="text-[11px] text-slate-400 mt-0.5 truncate" title={r.leaderTidsSummary}>
                 额 {fmtUsd(r.leaderTotalNotionalUsd)}
                 {Math.abs(r.leaderClosedPnlUsd) > 0.001
                   ? ` · 盈亏 ${fmtSignedUsd(r.leaderClosedPnlUsd)}`
@@ -772,7 +1164,7 @@ function AuditRowGroup({
           )}
         </td>
 
-        <td className="py-2.5 px-3 font-mono tabular-nums whitespace-nowrap">
+        <td className="py-2.5 px-2 font-mono tabular-nums whitespace-nowrap">
           <div className="text-slate-200">
             比例 {r.ratio.toFixed(6)} ({r.leaderWeightPct}%)
           </div>
@@ -782,7 +1174,7 @@ function AuditRowGroup({
           </div>
         </td>
 
-        <td className="py-2.5 px-3 font-mono tabular-nums text-right whitespace-nowrap">
+        <td className="py-2.5 px-2 font-mono tabular-nums text-right whitespace-nowrap">
           {r.myFilledSz > 0 ? (
             <>
               <div className="text-slate-100">
@@ -806,11 +1198,13 @@ function AuditRowGroup({
           )}
         </td>
 
-        <td className="py-2.5 px-3 min-w-[220px]">
+        <td className="py-2.5 px-2 min-w-[145px] max-w-[215px]">
           <div className={`font-medium ${OUTCOME_TEXT_CLASS[r.outcome]}`}>
             {OUTCOME_LABEL[r.outcome]}
           </div>
-          <div className="text-[11px] text-slate-400 mt-0.5 break-words">{r.reason}</div>
+          <div className="text-[11px] text-slate-400 mt-0.5 break-words line-clamp-2" title={r.reason}>
+            {r.reason}
+          </div>
         </td>
       </tr>
 
@@ -873,7 +1267,7 @@ function AuditRowGroup({
                   <button
                     type="button"
                     onClick={() => onCopy(JSON.stringify(r, null, 2), `json-${r.id}`)}
-                    className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-sans text-slate-200 inline-flex items-center gap-1"
+                    className="px-2.5 py-1 rounded bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-sans text-slate-200 inline-flex items-center gap-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                   >
                     {copiedId === `json-${r.id}` ? (
                       <Check className="w-3 h-3 text-emerald-400" />
@@ -895,34 +1289,34 @@ function AuditRowGroup({
                   <table className="w-full text-left border-collapse text-[11px] font-mono tabular-nums">
                     <thead className="bg-[#101622] text-slate-400 border-b border-white/10">
                       <tr>
-                        <th className="py-1.5 px-2.5">来源 · 时间(UTC+8)</th>
-                        <th className="py-1.5 px-2.5">动作/方向</th>
-                        <th className="py-1.5 px-2.5 text-right">价格</th>
-                        <th className="py-1.5 px-2.5 text-right">数量</th>
-                        <th className="py-1.5 px-2.5 text-right">名义额</th>
-                        <th className="py-1.5 px-2.5 text-right">前仓位 → 平仓PnL</th>
-                        <th className="py-1.5 px-2.5">TID / OID / 哈希</th>
+                        <th className="py-1.5 px-2 whitespace-nowrap">来源 · 时间</th>
+                        <th className="py-1.5 px-2 whitespace-nowrap">动作/方向</th>
+                        <th className="py-1.5 px-2 text-right whitespace-nowrap">价格</th>
+                        <th className="py-1.5 px-2 text-right whitespace-nowrap">数量</th>
+                        <th className="py-1.5 px-2 text-right whitespace-nowrap">名义额</th>
+                        <th className="py-1.5 px-2 text-right whitespace-nowrap">前仓位 → PnL</th>
+                        <th className="py-1.5 px-2 whitespace-nowrap">TID / OID / 哈希</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/8 text-slate-300">
                       {r.leaderFills.map((lf, idx) => (
                         <tr key={`${lf.tid}-${idx}`}>
-                          <td className="py-1.5 px-2.5 whitespace-nowrap">
-                            {lf.source.toUpperCase()} · {lf.timeStr}
+                          <td className="py-1.5 px-2 whitespace-nowrap">
+                            {lf.source.toUpperCase()} · {lf.timeStr.slice(5)}
                           </td>
-                          <td className="py-1.5 px-2.5 whitespace-nowrap">
+                          <td className="py-1.5 px-2 whitespace-nowrap">
                             {lf.dir || (lf.side === 'B' ? '买入' : '卖出')} (
                             {lf.crossed ? 'Taker' : 'Maker'})
                           </td>
-                          <td className="py-1.5 px-2.5 text-right whitespace-nowrap">${lf.px}</td>
-                          <td className="py-1.5 px-2.5 text-right whitespace-nowrap">{lf.sz}</td>
-                          <td className="py-1.5 px-2.5 text-right whitespace-nowrap">
+                          <td className="py-1.5 px-2 text-right whitespace-nowrap">${lf.px}</td>
+                          <td className="py-1.5 px-2 text-right whitespace-nowrap">{lf.sz}</td>
+                          <td className="py-1.5 px-2 text-right whitespace-nowrap">
                             ${lf.notional.toFixed(2)}
                           </td>
-                          <td className="py-1.5 px-2.5 text-right whitespace-nowrap">
+                          <td className="py-1.5 px-2 text-right whitespace-nowrap">
                             {lf.startPosition} · {fmtSignedUsd(lf.closedPnl)}
                           </td>
-                          <td className="py-1.5 px-2.5 whitespace-nowrap">
+                          <td className="py-1.5 px-2 whitespace-nowrap">
                             <span className="text-slate-400">
                               tid:{lf.tid} · oid:{lf.oid || '-'}
                             </span>
@@ -931,7 +1325,7 @@ function AuditRowGroup({
                                 href={lf.explorerUrl}
                                 target="_blank"
                                 rel="noreferrer"
-                                className="ml-2 text-blue-400 hover:underline inline-flex items-center gap-0.5"
+                                className="ml-2 text-blue-400 hover:underline inline-flex items-center gap-0.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded"
                               >
                                 链上哈希
                                 <ExternalLink className="w-3 h-3" />
