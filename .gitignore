@@ -9,5 +9,6 @@ coverage/
 console_auth.json
 leaders_config.json
 copy_state_*.json
+runtime_settings.json
 .cache/
 *.tmp

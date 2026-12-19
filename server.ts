@@ -151,7 +151,7 @@ async function main() {
         masterAddress: typeof req.body?.masterAddress === 'string' ? req.body.masterAddress : undefined,
         agentPrivateKey:
           typeof req.body?.agentPrivateKey === 'string' ? req.body.agentPrivateKey : undefined,
-        clear: Boolean(req.body?.clear),
+        clear: req.body?.clear === true,
       });
       res.json({ ok: true, ...result, status: engine.getStatusSnapshot() });
     } catch (e) {

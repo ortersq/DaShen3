@@ -170,6 +170,10 @@ export interface LeaderSnapshot {
 }
 
 interface PersistedBotState {
+  /** Wallet that owns this ledger; prevents cross-wallet attribution leakage. */
+  ownerAddress?: string;
+  stateMode?: 'DRY_RUN' | 'LIVE';
+  savedAtMs?: number;
   virtualPos: Record<string, Record<string, number>>;
   pendingDelta: Record<string, Record<string, number>>;
   lastRestPoll: number;
@@ -184,6 +188,16 @@ interface PersistedBotState {
   lastHeartbeatDate: string;
   tier?: number;
   wasDual: boolean;
+}
+
+interface PersistedRuntimeSettings {
+  version: 1;
+  dryRun: boolean;
+  followXyz: boolean;
+  notifyWebhookUrl: string;
+  tgBotToken: string;
+  tgChatId: string;
+  updatedAtMs: number;
 }
 
 function isSafeWebhookUrl(rawUrl: string): boolean {
@@ -330,6 +344,7 @@ export class HyperliquidCopyEngine {
   private isGeneratingDailyReport = false;
   private tradeLockTail: Promise<void> = Promise.resolve();
   private tradeLockHeld = false;
+  private statePersistenceFailed = false;
   private started = false;
   private readonly workDir: string;
   private readonly fillsStore: LeaderFillsStore;
@@ -368,6 +383,76 @@ export class HyperliquidCopyEngine {
     this.state = createEmptyState(this.leaderOrder);
     this.auditStore.init();
     this.recentLogs = this.auditStore.readRuntimeLogTail(500);
+    this.loadRuntimeSettings();
+  }
+
+  private getRuntimeSettingsFilePath(): string {
+    return path.resolve(this.workDir, 'runtime_settings.json');
+  }
+
+  private loadRuntimeSettings(): void {
+    const filePath = this.getRuntimeSettingsFilePath();
+    if (!fs.existsSync(filePath)) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as Partial<PersistedRuntimeSettings>;
+      if (!raw || raw.version !== 1) throw new Error('unsupported settings version');
+      const nextDryRun = typeof raw.dryRun === 'boolean' ? raw.dryRun : this.dryRun;
+      const nextFollowXyz = typeof raw.followXyz === 'boolean' ? raw.followXyz : this.followXyz;
+      let nextWebhook = this.notifyWebhookUrl;
+      if (typeof raw.notifyWebhookUrl === 'string') {
+        const url = raw.notifyWebhookUrl.trim();
+        if (url && !isSafeWebhookUrl(url)) throw new Error('invalid persisted webhook URL');
+        nextWebhook = url;
+      }
+      const nextTgToken = typeof raw.tgBotToken === 'string' ? raw.tgBotToken.trim() : this.tgBotToken;
+      const nextTgChatId = typeof raw.tgChatId === 'string' ? raw.tgChatId.trim() : this.tgChatId;
+      // Assign only after the whole file passed validation.
+      this.dryRun = nextDryRun;
+      this.followXyz = nextFollowXyz;
+      this.notifyWebhookUrl = nextWebhook;
+      this.tgBotToken = nextTgToken;
+      this.tgChatId = nextTgChatId;
+      this.logMsg(
+        `[运行设置] 已载入持久化覆盖: 模式=${this.dryRun ? 'DRY_RUN' : 'LIVE'} | XYZ=${this.followXyz ? '开启' : '关闭'}`
+      );
+    } catch (e) {
+      // Do not silently trust a partially corrupted file or disable safety
+      // switches from it. Fall back to environment defaults and make the
+      // degraded startup visible in the runtime log.
+      this.logMsg(
+        `[运行设置] 持久化文件无效，已使用环境变量默认值: ${e instanceof Error ? e.message : String(e)}`
+      );
+    }
+  }
+
+  private saveRuntimeSettings(next: Pick<PersistedRuntimeSettings, 'dryRun' | 'followXyz' | 'notifyWebhookUrl' | 'tgBotToken' | 'tgChatId'>): boolean {
+    const filePath = this.getRuntimeSettingsFilePath();
+    const data: PersistedRuntimeSettings = {
+      version: 1,
+      ...next,
+      updatedAtMs: Date.now(),
+    };
+    try {
+      const tmp = `${filePath}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
+      try {
+        fs.chmodSync(tmp, 0o600);
+      } catch {
+        // Windows may not support POSIX modes; file remains local to the app owner.
+      }
+      fs.renameSync(tmp, filePath);
+      try {
+        fs.chmodSync(filePath, 0o600);
+      } catch {
+        // best effort
+      }
+      return true;
+    } catch (e) {
+      this.logMsg(
+        `[运行设置] 持久化失败，本次设置未生效: ${e instanceof Error ? e.message : String(e)}`
+      );
+      return false;
+    }
   }
 
   private getLeadersConfigFilePath(): string {
@@ -653,6 +738,26 @@ export class HyperliquidCopyEngine {
       loaded = null;
     }
 
+    const currentOwner = this.masterAddress.trim().toLowerCase();
+    if (loaded) {
+      const savedOwner = typeof loaded.ownerAddress === 'string' ? loaded.ownerAddress.toLowerCase() : '';
+      const savedMode = loaded.stateMode;
+      const currentMode = this.dryRun ? 'DRY_RUN' : 'LIVE';
+      if (!savedOwner) {
+        // Legacy unowned files cannot be safely attributed after a wallet or
+        // mode change. Ignore them; startup reconciliation will fail closed if
+        // there is any real on-chain exposure to explain.
+        this.logMsg('[状态保护] 发现未绑定钱包的旧版状态文件，已忽略，不将其载入当前账户');
+        loaded = null;
+      } else if (!currentOwner || savedOwner !== currentOwner) {
+        this.logMsg('[状态保护] 状态文件属于其他主钱包，已忽略，防止跨账户串用待补平队列');
+        loaded = null;
+      } else if (savedMode && savedMode !== currentMode) {
+        this.logMsg('[状态保护] 状态文件模式与当前运行模式不符，已忽略');
+        loaded = null;
+      }
+    }
+
     const base = createEmptyState(this.leaderOrder);
     if (loaded && loaded.virtualPos && loaded.pendingDelta) {
       const allAddrs = new Set<string>([
@@ -705,15 +810,30 @@ export class HyperliquidCopyEngine {
     }
   }
 
-  private saveState(): void {
-    if (this.getKeyMode() === 'unconfigured') return;
+  private saveState(): boolean {
+    if (this.getKeyMode() === 'unconfigured') return false;
     const stateFile = this.getStateFilePath();
     try {
       const tmp = `${stateFile}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.state, null, 2), 'utf-8');
+      const payload: PersistedBotState = {
+        ...this.state,
+        ownerAddress: this.masterAddress.trim().toLowerCase(),
+        stateMode: this.dryRun ? 'DRY_RUN' : 'LIVE',
+        savedAtMs: Date.now(),
+      };
+      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf-8');
       fs.renameSync(tmp, stateFile);
-    } catch {
-      // ignore disk write issues in read-only containers
+      if (this.statePersistenceFailed) {
+        this.statePersistenceFailed = false;
+        this.logMsg('[状态保护] 状态持久化已恢复；后续新增风险将按正常规则重新评估');
+      }
+      return true;
+    } catch (e) {
+      this.statePersistenceFailed = true;
+      this.logMsg(
+        `[状态保护] 状态落盘失败，已暂停新增风险并保留内存账本: ${e instanceof Error ? e.message : String(e)}`
+      );
+      return false;
     }
   }
 
@@ -725,7 +845,10 @@ export class HyperliquidCopyEngine {
     this.state.orderClientIds[scopeKey] = seed;
     // Persist the idempotency seed before submitting an order that has no
     // naturally unique leader tid (orphan-close retries).
-    this.saveState();
+    if (!this.saveState()) {
+      delete this.state.orderClientIds[scopeKey];
+      return '';
+    }
     return seed;
   }
 
@@ -867,6 +990,29 @@ export class HyperliquidCopyEngine {
     this.lastOrphanCloseRetryMs.clear();
   }
 
+  /**
+   * Move ledger files out of the active state namespace when ownership is
+   * cleared or changes. They remain available for manual audit under .cache.
+   */
+  private archiveStateFiles(reason: string): boolean {
+    const archiveDir = path.join(this.workDir, '.cache', 'state-archive');
+    const stamp = new Date().toISOString().replace(/[-:.]/g, '');
+    try {
+      fs.mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
+      for (const name of ['copy_state_dry.json', 'copy_state_live.json']) {
+        const src = path.join(this.workDir, name);
+        if (!fs.existsSync(src)) continue;
+        fs.renameSync(src, path.join(archiveDir, `${name}.${reason}.${stamp}.bak`));
+      }
+      return true;
+    } catch (e) {
+      this.logMsg(
+        `[状态保护] 归档旧账本失败，已取消钱包变更: ${e instanceof Error ? e.message : String(e)}`
+      );
+      return false;
+    }
+  }
+
   public async configureWallet(params: {
     masterAddress?: string;
     agentPrivateKey?: string;
@@ -885,18 +1031,20 @@ export class HyperliquidCopyEngine {
     agentPrivateKey?: string;
     clear?: boolean;
   }): Promise<{ keyMode: KeyMode; message: string }> {
-    this.stateEpoch += 1;
-    this.resetTransientBuffers();
-    this.leverageSetCoins.clear();
-    this.accountAbstractionMode = 'unknown';
-
     if (params.clear) {
+      if (!this.archiveStateFiles('cleared')) {
+        throw new Error('旧账本归档失败，钱包未被清除，请检查磁盘权限');
+      }
+      this.stateEpoch += 1;
+      this.resetTransientBuffers();
+      this.leverageSetCoins.clear();
       this.masterAddress = '';
       this.agentPrivateKey = '';
       this.exchangeClient = null;
       this.state = createEmptyState(this.leaderOrder);
       this.accountAbstractionMode = '未配置';
       this.accountSnapshotComplete = false;
+      this.statePersistenceFailed = false;
       this.leaderLastFetchSuccessMs = {};
       this.autoModeDesc = '未配置主钱包地址（只读监控公开大神，不展示虚假账户数据）';
       this.accountSnapshot = {
@@ -929,6 +1077,18 @@ export class HyperliquidCopyEngine {
       // validate format via privateKeyToAccount
       privateKeyToAccount(normalizedKey as `0x${string}`);
     }
+
+    const previousOwner = this.masterAddress.trim().toLowerCase();
+    if (previousOwner && previousOwner !== nextMaster.toLowerCase()) {
+      if (!this.archiveStateFiles('wallet-change')) {
+        throw new Error('旧钱包账本归档失败，钱包未切换，请检查磁盘权限');
+      }
+    }
+    this.stateEpoch += 1;
+    this.resetTransientBuffers();
+    this.leverageSetCoins.clear();
+    this.accountAbstractionMode = 'unknown';
+    this.statePersistenceFailed = false;
 
     this.masterAddress = nextMaster;
     // A wallet change requires fresh leader NAV data before new risk can open.
@@ -979,43 +1139,81 @@ export class HyperliquidCopyEngine {
     tgBotToken?: string;
     tgChatId?: string;
   }): Promise<void> {
+    const next = {
+      dryRun: this.dryRun,
+      followXyz: this.followXyz,
+      notifyWebhookUrl: this.notifyWebhookUrl,
+      tgBotToken: this.tgBotToken,
+      tgChatId: this.tgChatId,
+    };
+
+    // Validate every field before mutating any live runtime state.
     if (typeof params.dryRun === 'boolean') {
       if (!params.dryRun && this.getKeyMode() !== 'full') {
         throw new Error('切换到实盘模式 (LIVE) 前必须先配置有效的 MASTER_ADDRESS 和 AGENT_PRIVATE_KEY');
       }
-      if (this.dryRun !== params.dryRun) {
-        this.stateEpoch += 1;
-        this.resetTransientBuffers();
-        this.dryRun = params.dryRun;
-        this.loadState();
-        this.logMsg(`运行模式已切换为: ${this.dryRun ? '模拟演习 DRY_RUN' : '实盘交易 LIVE'}`);
-        if (this.masterAddress) {
-          await this.refreshAll(true);
-          this.reconcileOnStartup();
-        }
+      next.dryRun = params.dryRun;
+    }
+    if (typeof params.followXyz === 'boolean') next.followXyz = params.followXyz;
+    if (typeof params.notifyWebhookUrl === 'string') {
+      const url = params.notifyWebhookUrl.trim();
+      if (url.length > 2048) throw new Error('通知 Webhook URL 过长');
+      if (url && !isSafeWebhookUrl(url)) {
+        throw new Error('通知 Webhook URL 必须为合法的公网 http/https 地址');
       }
+      next.notifyWebhookUrl = url;
+    }
+    if (typeof params.tgBotToken === 'string') {
+      const token = params.tgBotToken.trim();
+      if (token.length > 4096) throw new Error('Telegram Token 过长');
+      next.tgBotToken = token;
+    }
+    if (typeof params.tgChatId === 'string') {
+      const chatId = params.tgChatId.trim();
+      if (chatId.length > 256) throw new Error('Telegram Chat ID 过长');
+      next.tgChatId = chatId;
     }
 
-    if (typeof params.followXyz === 'boolean' && this.followXyz !== params.followXyz) {
-      this.followXyz = params.followXyz;
+    const changed =
+      next.dryRun !== this.dryRun ||
+      next.followXyz !== this.followXyz ||
+      next.notifyWebhookUrl !== this.notifyWebhookUrl ||
+      next.tgBotToken !== this.tgBotToken ||
+      next.tgChatId !== this.tgChatId;
+    if (!changed) return;
+
+    // Persist the complete candidate BEFORE applying it. If atomic write fails,
+    // surface an error and leave all in-memory settings untouched.
+    if (!this.saveRuntimeSettings(next)) {
+      throw new Error('运行设置持久化失败，本次修改未生效');
+    }
+
+    const modeChanged = next.dryRun !== this.dryRun;
+    const xyzChanged = next.followXyz !== this.followXyz;
+    if (modeChanged) {
+      this.stateEpoch += 1;
+      this.resetTransientBuffers();
+      this.dryRun = next.dryRun;
+      this.loadState();
+      this.logMsg(`运行模式已切换为: ${this.dryRun ? '模拟演习 DRY_RUN' : '实盘交易 LIVE'}`);
+    }
+    this.followXyz = next.followXyz;
+    this.notifyWebhookUrl = next.notifyWebhookUrl;
+    this.tgBotToken = next.tgBotToken;
+    this.tgChatId = next.tgChatId;
+
+    if (modeChanged && this.masterAddress) {
+      await this.refreshAll(true);
+      this.reconcileOnStartup();
+    }
+    if (xyzChanged) {
       await this.initClients();
       await this.refreshAll(false);
       this.logMsg(`XYZ 美股合约监听开关已设为: ${this.followXyz ? '开启' : '关闭'}`);
     }
-
-    if (typeof params.notifyWebhookUrl === 'string') {
-      const url = params.notifyWebhookUrl.trim();
-      if (url && !isSafeWebhookUrl(url)) {
-        throw new Error('通知 Webhook URL 必须为合法的公网 http/https 地址');
-      }
-      this.notifyWebhookUrl = url;
-    }
-    if (typeof params.tgBotToken === 'string') {
-      this.tgBotToken = params.tgBotToken.trim();
-    }
-    if (typeof params.tgChatId === 'string') {
-      this.tgChatId = params.tgChatId.trim();
-    }
+    this.logMsg(
+      `[运行设置] 已持久化: 模式=${this.dryRun ? 'DRY_RUN' : 'LIVE'} | XYZ=${this.followXyz ? '开启' : '关闭'} | Telegram=${this.tgBotToken && this.tgChatId ? '已配置' : '未配置'} | Webhook=${this.notifyWebhookUrl ? '已配置' : '未配置'}`
+    );
   }
 
   private async disconnectWebSocket(): Promise<void> {
@@ -1605,6 +1803,7 @@ export class HyperliquidCopyEngine {
       Boolean(this.state.manualPaused[addr]) ||
       Boolean(this.leaderAutoPaused[addr]) ||
       Boolean(this.state.onlyReduce[addr]) ||
+      this.statePersistenceFailed ||
       Boolean(this.getLeaderDataGuardReason(addr)) ||
       (this.liveWeights[addr] ?? 0) <= 0
     );
@@ -2302,6 +2501,7 @@ export class HyperliquidCopyEngine {
               ? this.state.globalPauseReason || '全局手动暂停'
               : leaderDataGuard ||
                 this.leaderPauseReason[leader] ||
+                (this.statePersistenceFailed ? '状态持久化失败，暂停新开仓' : '') ||
                 (this.state.onlyReduce[leader] ? '仅平不开收尾模式' : '保护暂停');
             this.recordCopyAudit({
               leaderAddress: leader,
@@ -3103,6 +3303,10 @@ export class HyperliquidCopyEngine {
             orphanScope,
             `orphan:${leader}:${coin}:${curV.toFixed(8)}:${pend.toFixed(8)}`
           );
+          if (!orderSeed) {
+            this.logMsg(`[自动补平] ${coin} 幂等种子落盘失败，跳过本轮补平以保持状态可恢复`);
+            continue;
+          }
           this.logMsg(
             `[自动补平] ${leaderFlat ? '大神已清仓' : '大神方向已反转'} ${coin}，自动补单全平残留 ${plan.closeSz}`
           );
@@ -3874,6 +4078,7 @@ export class HyperliquidCopyEngine {
       if (paused) {
         if (this.state.globalManualPause) reason = this.state.globalPauseReason || '全局手动暂停';
         else if (this.state.manualPaused[addr]) reason = '手动暂停';
+        else if (this.statePersistenceFailed) reason = '状态持久化失败，暂停新开仓';
         else if (this.state.onlyReduce[addr]) reason = '收尾仅平不开';
         else if (this.getLeaderDataGuardReason(addr)) reason = this.getLeaderDataGuardReason(addr);
         else reason = this.leaderPauseReason[addr] || '风控触发';

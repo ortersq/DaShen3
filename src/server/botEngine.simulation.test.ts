@@ -981,3 +981,117 @@ test('engine simulation: emergency close waits for an in-flight fill and the fil
     h.cleanup();
   }
 });
+
+test('engine simulation: runtime settings persist atomically and invalid updates change nothing', async () => {
+  const h = createHarness();
+  try {
+    const settingsFile = path.join(h.dir, 'runtime_settings.json');
+    await h.e.updateSettings({
+      tgBotToken: 'test-only-token',
+      tgChatId: '12345',
+      notifyWebhookUrl: 'https://example.com/hook',
+      followXyz: true,
+    });
+    assert.equal(fs.existsSync(settingsFile), true);
+    const saved = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+    assert.equal(saved.tgBotToken, 'test-only-token');
+    assert.equal(saved.tgChatId, '12345');
+    assert.equal(saved.notifyWebhookUrl, 'https://example.com/hook');
+
+    const dryBefore = h.e.dryRun;
+    const followBefore = h.e.followXyz;
+    await assert.rejects(
+      () =>
+        h.e.updateSettings({
+          dryRun: true,
+          followXyz: false,
+          notifyWebhookUrl: 'ftp://example.com/not-allowed',
+        }),
+      /Webhook/
+    );
+    assert.equal(h.e.dryRun, dryBefore, 'failed validation must not partially switch mode');
+    assert.equal(h.e.followXyz, followBefore, 'failed validation must not partially change XYZ');
+    assert.equal(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).tgBotToken, 'test-only-token');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('engine simulation: persisted runtime settings override environment defaults on restart', () => {
+  const h = createHarness();
+  const previousDryRun = process.env.DRY_RUN;
+  try {
+    fs.writeFileSync(
+      path.join(h.dir, 'runtime_settings.json'),
+      JSON.stringify({
+        version: 1,
+        dryRun: true,
+        followXyz: false,
+        notifyWebhookUrl: '',
+        tgBotToken: '',
+        tgChatId: '',
+        updatedAtMs: Date.now(),
+      })
+    );
+    process.env.DRY_RUN = 'false';
+    const reopened: any = new HyperliquidCopyEngine({
+      workDir: h.dir,
+      infoClient: h.market.infoClient,
+      exchangeClient: h.market.exchangeClient,
+    });
+    assert.equal(reopened.dryRun, true);
+    assert.equal(reopened.followXyz, false);
+  } finally {
+    if (previousDryRun === undefined) delete process.env.DRY_RUN;
+    else process.env.DRY_RUN = previousDryRun;
+    h.cleanup();
+  }
+});
+
+test('engine simulation: state is wallet-bound and clearing a wallet archives the ledger', async () => {
+  const h = createHarness();
+  try {
+    h.e.state.virtualPos[LEADER].BTC = 1;
+    h.e.state.pendingDelta[LEADER].BTC = -1;
+    assert.equal(h.e.saveState(), true);
+    const saved = JSON.parse(fs.readFileSync(path.join(h.dir, 'copy_state_live.json'), 'utf8'));
+    assert.equal(saved.ownerAddress, MASTER.toLowerCase());
+    assert.equal(saved.stateMode, 'LIVE');
+
+    h.e.masterAddress = '0x' + 'cd'.repeat(20);
+    h.e.loadState();
+    assert.equal(h.e.state.virtualPos[LEADER]?.BTC, undefined);
+
+    h.e.masterAddress = MASTER;
+    h.e.loadState();
+    h.e.state.virtualPos[LEADER].BTC = 1;
+    h.e.state.pendingDelta[LEADER].BTC = -1;
+    assert.equal(h.e.saveState(), true);
+    await h.e.configureWallet({ clear: true });
+    assert.equal(h.e.state.virtualPos[LEADER]?.BTC, undefined);
+    assert.equal(fs.existsSync(path.join(h.dir, 'copy_state_live.json')), false);
+    const archived = fs.readdirSync(path.join(h.dir, '.cache', 'state-archive'));
+    assert.equal(archived.some((name) => name.startsWith('copy_state_live.json.cleared.')), true);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('engine simulation: state write failure blocks new risk and clears after recovery', () => {
+  const h = createHarness();
+  try {
+    const originalPathFn = h.e.getStateFilePath.bind(h.e);
+    h.e.getStateFilePath = () => path.join(h.dir, 'missing-parent', 'state.json');
+    assert.equal(h.e.saveState(), false);
+    assert.equal(h.e.statePersistenceFailed, true);
+    assert.equal(h.e.isOpenBlocked(LEADER), true);
+    assert.equal(h.e.getStatusSnapshot().leaders.find((l: any) => l.address === LEADER).pauseReason, '状态持久化失败，暂停新开仓');
+
+    h.e.getStateFilePath = originalPathFn;
+    assert.equal(h.e.saveState(), true);
+    assert.equal(h.e.statePersistenceFailed, false);
+    assert.equal(h.e.isOpenBlocked(LEADER), false);
+  } finally {
+    h.cleanup();
+  }
+});
